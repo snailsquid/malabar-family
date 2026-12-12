@@ -21,8 +21,8 @@ cargo run --manifest-path ../malabar/Cargo.toml --bin malabar-cli -- --plugins .
 Then in the simulator:
 
 ```text
-!market
-!enable chores
-!enable to-buy
-!enable remind-me
+.market
+.enable chores
+.enable to-buy
+.enable remind-me
 ```
