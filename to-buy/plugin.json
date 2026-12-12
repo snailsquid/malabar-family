@@ -1,0 +1,14 @@
+{
+  "id": "to-buy",
+  "name": "To Buy",
+  "version": "0.1.0",
+  "description": "Shared family grocery and shopping list.",
+  "entry": "index.js",
+  "room_scope": "any",
+  "commands": [],
+  "config": [],
+  "requires": {
+    "platform": ["send_text", "reply"],
+    "store": true
+  }
+}

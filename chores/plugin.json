@@ -1,0 +1,15 @@
+{
+  "id": "chores",
+  "name": "Family Chores",
+  "version": "0.1.0",
+  "description": "Track, assign, and rotate household chores.",
+  "entry": "index.js",
+  "room_scope": "any",
+  "commands": [],
+  "config": [],
+  "requires": {
+    "platform": ["send_text", "reply"],
+    "store": true,
+    "scheduler": true
+  }
+}

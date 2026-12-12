@@ -1,0 +1,15 @@
+{
+  "id": "remind-me",
+  "name": "Remind Me",
+  "version": "0.1.0",
+  "description": "One-shot and recurring reminders for rooms and DMs.",
+  "entry": "index.js",
+  "room_scope": "any",
+  "commands": [],
+  "config": [],
+  "requires": {
+    "platform": ["send_text", "reply"],
+    "store": true,
+    "scheduler": true
+  }
+}
