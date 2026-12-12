@@ -2,13 +2,43 @@
   "id": "remind-me",
   "name": "Remind Me",
   "version": "0.1.0",
-  "description": "One-shot and recurring reminders for rooms and DMs.",
+  "description": "One-shot and recurring reminders for rooms and DMs with mentions and reply-to-snooze.",
   "entry": "index.js",
   "room_scope": "any",
-  "commands": [],
-  "config": [],
+  "commands": [
+    {
+      "name": "remind",
+      "description": "Create, list, edit, or cancel reminders",
+      "usage": "[me|@user|everyone] <when> [to] <message> | list | cancel <id> | edit <id> ..."
+    },
+    {
+      "name": "reminders",
+      "description": "List upcoming reminders in this room",
+      "usage": "[mine]"
+    }
+  ],
+  "config": [
+    {
+      "key": "default_snooze_mins",
+      "type": "number",
+      "description": "Default snooze duration in minutes when replying bare 'snooze'",
+      "default": 15
+    },
+    {
+      "key": "max_reminders",
+      "type": "number",
+      "description": "Maximum number of active reminders allowed per room",
+      "default": 50
+    },
+    {
+      "key": "grace_window_mins",
+      "type": "number",
+      "description": "Catch-up grace window in minutes for overdue one-shot reminders after downtime",
+      "default": 60
+    }
+  ],
   "requires": {
-    "platform": ["send_text", "reply"],
+    "platform": ["send_text", "reply", "mentions"],
     "store": true,
     "scheduler": true
   }
