@@ -432,10 +432,16 @@ test("mention parsing, link deduplication, full JID, stale aliases, and 2-part s
   const walk = h.store.get("state").chores.find((c) => c.id === 2);
   assert.deepEqual(walk.assignees, [{ userId: null, name: "Stray" }]);
 
+  r = h.cmd("chore", "add Clean @628444's room | daily | @628444", h.alice, {
+    mentions: ["628444@s.whatsapp.net"],
+  });
+  const cleanRoom = h.store.get("state").chores.find((c) => c.title === "Clean @628444's room");
+  assert.deepEqual(cleanRoom.assignees, [{ userId: "628444@s.whatsapp.net", name: "628444" }]);
+
   r = h.cmd("chore", "add Typo | daily | @fake @628222", h.alice, {
     mentions: [h.bob.id],
   });
-  const typo = h.store.get("state").chores.find((c) => c.id === 3);
+  const typo = h.store.get("state").chores.find((c) => c.title === "Typo");
   assert.deepEqual(typo.assignees, [
     { userId: null, name: "fake" },
     { userId: h.bob.id, name: "Bob" },

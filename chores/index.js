@@ -439,7 +439,8 @@ function parseAssignees(raw, msgMentions, state, excludedText) {
   }
 
   const parts = splitAssigneeTokens(text);
-  const unusedMentions = filterAssigneeMentions(msgMentions, excludedText);
+  const exactMentions = Array.isArray(msgMentions) ? msgMentions.slice() : [];
+  const fallbackMentions = filterAssigneeMentions(msgMentions, excludedText);
   const resolved = new Array(parts.length).fill(null);
 
   for (let i = 0; i < parts.length; i++) {
@@ -447,11 +448,13 @@ function parseAssignees(raw, msgMentions, state, excludedText) {
     if (!token.startsWith("@")) continue;
     const handle = token.slice(1).trim();
     if (!handle) continue;
-    const idx = unusedMentions.findIndex(
+    const idx = exactMentions.findIndex(
       (jid) => jid.toLowerCase() === handle.toLowerCase() || localPart(jid).toLowerCase() === handle.toLowerCase()
     );
     if (idx >= 0) {
-      const matchedJid = unusedMentions.splice(idx, 1)[0];
+      const matchedJid = exactMentions.splice(idx, 1)[0];
+      const fbIdx = fallbackMentions.indexOf(matchedJid);
+      if (fbIdx >= 0) fallbackMentions.splice(fbIdx, 1);
       const known = state.members[matchedJid];
       const displayName = known && known.name ? known.name : localPart(matchedJid);
       if (!known) {
@@ -469,11 +472,11 @@ function parseAssignees(raw, msgMentions, state, excludedText) {
       if (!handle) continue;
       const known = findMemberByName(state, handle);
       if (known) {
-        const idx = unusedMentions.indexOf(known.userId);
-        if (idx >= 0) unusedMentions.splice(idx, 1);
+        const idx = fallbackMentions.indexOf(known.userId);
+        if (idx >= 0) fallbackMentions.splice(idx, 1);
         resolved[i] = { userId: known.userId, name: known.name };
-      } else if (unusedMentions.length > 0) {
-        const matchedJid = unusedMentions.shift();
+      } else if (fallbackMentions.length > 0) {
+        const matchedJid = fallbackMentions.shift();
         const mem = state.members[matchedJid];
         const displayName = mem && mem.name ? mem.name : handle;
         if (!mem) {
