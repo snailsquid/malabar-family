@@ -1,6 +1,10 @@
 const MAX_DELAY_SECS = 365 * 86400;
 const FIRE_SESSION_TTL_SECS = 86400;
 const DELAYED_NOTICE_THRESHOLD_SECS = 120;
+const MAX_TEXT_LEN = 500;
+const PRUNE_SAFETY_MS = 60_000;
+const PRUNE_OVERDUE_BUFFER_SECS = 120;
+const VALID_HOURLY_DIVISORS = new Set([1, 2, 3, 4, 6, 8, 12]);
 
 const UNIT_SECS = {
   s: 1,
@@ -66,24 +70,50 @@ function pad2(n) {
   return n < 10 ? "0" + n : String(n);
 }
 
-function clampConfigInt(ctx, key, fallback, min, max) {
-  const raw = Number(ctx.config.get(key));
+export function clampConfigInt(ctx, key, fallback, min, max) {
+  const rawVal = ctx.config.get(key);
+  if (rawVal == null || rawVal === "" || typeof rawVal === "boolean") {
+    return fallback;
+  }
+  const raw = Number(rawVal);
   if (!Number.isFinite(raw)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(raw)));
 }
 
-function getNowMs(ctx) {
-  if (ctx && ctx.message && ctx.message.timestamp) {
-    const parsed = Date.parse(ctx.message.timestamp);
-    if (Number.isFinite(parsed)) return parsed;
+export function jidUserPart(userId) {
+  const s = String(userId || "");
+  const at = s.indexOf("@");
+  const base = at > 0 ? s.slice(0, at) : s;
+  const colon = base.indexOf(":");
+  return colon > 0 ? base.slice(0, colon) : base;
+}
+
+function jidDomainFamily(userId) {
+  const s = String(userId || "").toLowerCase();
+  const at = s.indexOf("@");
+  if (at < 0) return "";
+  const domain = s.slice(at + 1);
+  if (domain === "c.us" || domain === "s.whatsapp.net") return "wa_pn";
+  return domain;
+}
+
+function sameUserId(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const domA = jidDomainFamily(a);
+  const domB = jidDomainFamily(b);
+  if (domA && domA === domB) {
+    return jidUserPart(a).toLowerCase() === jidUserPart(b).toLowerCase();
   }
-  return Date.now();
+  return false;
+}
+
+function listIncludesUser(ids, userId) {
+  return Array.isArray(ids) && ids.some((id) => sameUserId(id, userId));
 }
 
 export function mentionTag(userId) {
-  const s = String(userId || "");
-  const idx = s.indexOf("@");
-  return "@" + (idx > 0 ? s.slice(0, idx) : s);
+  return "@" + jidUserPart(userId);
 }
 
 export function formatUtcTimestamp(isoOrMs) {
@@ -129,36 +159,60 @@ export function formatDurationShort(totalSecs) {
 }
 
 function parseClockToken(input) {
-  // Matches: 18:30, 9:05, 9am, 9:30pm, 9 pm (with optional leading "at ")
-  const m = input.match(
-    /^(?:at\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm))?(?=\s|$|[|,.;!?])/i
+  const attempt = input.match(
+    /^(at\s+)?(\d+)(?::(\d+))?(?:\s*(am|pm))?(?=\s|$|[|,.;!?])/i
   );
-  if (!m) return null;
-  const hasColon = m[2] !== undefined;
-  const meridiem = m[3] ? m[3].toLowerCase() : null;
-  // Bare integer without ":" or am/pm is not a clock time.
-  if (!hasColon && !meridiem) return null;
+  if (!attempt) return null;
 
-  let hour = Number(m[1]);
-  const minute = hasColon ? Number(m[2]) : 0;
-  if (minute < 0 || minute > 59) return null;
+  const hadAt = Boolean(attempt[1]);
+  const hourStr = attempt[2];
+  const minStr = attempt[3];
+  const meridiem = attempt[4] ? attempt[4].toLowerCase() : null;
+  const hasColon = minStr !== undefined;
+
+  if (!hasColon && !meridiem) {
+    if (hadAt) {
+      return {
+        error: `Invalid time \`${attempt[0].trim()}\`. Use \`HH:MM\` (e.g. \`18:30\`) or \`am\`/\`pm\` (e.g. \`9am\`).`,
+      };
+    }
+    return null;
+  }
+
+  if (hasColon && minStr.length !== 2) {
+    return {
+      error: `Invalid time \`${attempt[0].trim()}\`. Minutes must be 2 digits (e.g. \`09:05\`).`,
+    };
+  }
+
+  let hour = Number(hourStr);
+  const minute = hasColon ? Number(minStr) : 0;
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) {
+    return {
+      error: `Invalid time \`${attempt[0].trim()}\`. Minutes must be 00–59.`,
+    };
+  }
 
   if (meridiem) {
-    if (hour < 1 || hour > 12) return null;
+    if (!Number.isInteger(hour) || hour < 1 || hour > 12) {
+      return {
+        error: `Invalid 12-hour time \`${attempt[0].trim()}\`. Hours must be 1–12 with am/pm.`,
+      };
+    }
     if (meridiem === "am") {
       hour = hour === 12 ? 0 : hour;
     } else {
       hour = hour === 12 ? 12 : hour + 12;
     }
-  } else if (hour < 0 || hour > 23) {
-    return null;
+  } else if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+    return {
+      error: `Invalid 24-hour time \`${attempt[0].trim()}\`. Hours must be 00–23.`,
+    };
   }
 
-  return {
-    hour,
-    minute,
-    rest: input.slice(m[0].length).trimStart(),
-  };
+  let rest = input.slice(attempt[0].length);
+  rest = rest.replace(/^[,;]+/, "").trimStart();
+  return { hour, minute, rest };
 }
 
 function parseRelativePrefix(input, nowMs) {
@@ -174,10 +228,10 @@ function parseRelativePrefix(input, nowMs) {
 
   while (cursor.length > 0) {
     const before = cursor;
-    // Allow optional "and" between duration segments after first segment.
-    const nextCursor = matchedAny ? cursor.replace(/^and\s+/i, "") : cursor;
+    const nextCursor = matchedAny
+      ? cursor.replace(/^(?:,\s*(?:and\s+)?|\s*and\s+)/i, "")
+      : cursor;
 
-    // Compact chain like 2h15m30s or single token like 30m, 2 hours
     const mCompact = nextCursor.match(
       /^((?:\d+\s*[a-zA-Z]+)+)(?=\s|$|[|,.;!?])/
     );
@@ -231,6 +285,7 @@ function parseRelativePrefix(input, nowMs) {
     };
   }
 
+  cursor = cursor.replace(/^[,;:]+/, "").trimStart();
   const runAtMs = nowMs + totalSecs * 1000;
   const runAtIso = new Date(runAtMs).toISOString();
   return {
@@ -256,38 +311,42 @@ function parseRecurringPrefix(input) {
   }
 
   const recurringHelp =
-    "Supported recurring schedules (UTC): `every <1-23>h`, `every day HH:MM`, `every weekdays HH:MM`, `every weekends HH:MM`, `every mon,wed HH:MM`, `monthly <1-28> HH:MM`.";
+    "Supported recurring schedules (UTC): `every <1|2|3|4|6|8|12>h`, `every day HH:MM`, `every weekdays HH:MM`, `every weekends HH:MM`, `every mon,wed HH:MM`, `monthly <1-28> HH:MM`.";
 
   if (hasEvery) {
     s = s.replace(/^every\s*/i, "");
   }
 
-  // 1. every hour / every <N>h / every <N> hours
   if (hasEvery) {
     const mHour = s.match(
       /^(?:(\d+)\s*)?(h|hr|hrs|hour|hours)(?=\s|$|[|,.;!?])/i
     );
     if (mHour) {
       const n = mHour[1] ? Number(mHour[1]) : 1;
-      if (!Number.isInteger(n) || n < 1 || n > 23) {
-        return { error: "Hourly interval must be between 1 and 23 hours. " + recurringHelp };
+      if (!VALID_HOURLY_DIVISORS.has(n)) {
+        return {
+          error:
+            "Hourly intervals must divide 24 evenly (`1, 2, 3, 4, 6, 8, or 12` hours). " +
+            recurringHelp,
+        };
       }
       const cronExpr = n === 1 ? "0 * * * *" : "0 */" + n + " * * *";
       const label = n === 1 ? "every hour (UTC)" : "every " + n + "h (UTC)";
+      const rest = s.slice(mHour[0].length).replace(/^[,;:]+/, "").trimStart();
       return {
         kind: "recurring",
         cronExpr,
         scheduleLabel: label,
-        rest: s.slice(mHour[0].length).trimStart(),
+        rest,
       };
     }
   }
 
-  // 2. daily / every day
-  const mDay = s.match(/^(?:day|daily)(?=\s|$)/i);
+  const mDay = s.match(/^(?:day|daily)(?=\s|$|[|,;])/i);
   if (mDay) {
-    const after = s.slice(mDay[0].length).trimStart();
+    const after = s.slice(mDay[0].length).replace(/^[,;]+/, "").trimStart();
     const clk = parseClockToken(after);
+    if (clk && clk.error) return clk;
     const hour = clk ? clk.hour : 9;
     const minute = clk ? clk.minute : 0;
     const rest = clk ? clk.rest : after;
@@ -299,11 +358,11 @@ function parseRecurringPrefix(input) {
     };
   }
 
-  // 3. weekdays / every weekday(s)
-  const mWd = s.match(/^weekdays?(?=\s|$)/i);
+  const mWd = s.match(/^weekdays?(?=\s|$|[|,;])/i);
   if (mWd) {
-    const after = s.slice(mWd[0].length).trimStart();
+    const after = s.slice(mWd[0].length).replace(/^[,;]+/, "").trimStart();
     const clk = parseClockToken(after);
+    if (clk && clk.error) return clk;
     const hour = clk ? clk.hour : 9;
     const minute = clk ? clk.minute : 0;
     const rest = clk ? clk.rest : after;
@@ -315,11 +374,11 @@ function parseRecurringPrefix(input) {
     };
   }
 
-  // 4. weekends / every weekend(s)
-  const mWe = s.match(/^weekends?(?=\s|$)/i);
+  const mWe = s.match(/^weekends?(?=\s|$|[|,;])/i);
   if (mWe) {
-    const after = s.slice(mWe[0].length).trimStart();
+    const after = s.slice(mWe[0].length).replace(/^[,;]+/, "").trimStart();
     const clk = parseClockToken(after);
+    if (clk && clk.error) return clk;
     const hour = clk ? clk.hour : 9;
     const minute = clk ? clk.minute : 0;
     const rest = clk ? clk.rest : after;
@@ -331,7 +390,6 @@ function parseRecurringPrefix(input) {
     };
   }
 
-  // 5. monthly <1-28> [at] <clock> | every month [on] <1-28> [at] <clock>
   const mMonth = s.match(/^(?:monthly|month)(?=\s|$)/i);
   if (mMonth) {
     let after = s.slice(mMonth[0].length).trimStart();
@@ -348,8 +406,9 @@ function parseRecurringPrefix(input) {
         error: "Monthly reminders support days 1–28 so they fire reliably every month.",
       };
     }
-    const afterDom = after.slice(mDom[0].length).trimStart();
+    const afterDom = after.slice(mDom[0].length).replace(/^[,;]+/, "").trimStart();
     const clk = parseClockToken(afterDom);
+    if (clk && clk.error) return clk;
     const hour = clk ? clk.hour : 9;
     const minute = clk ? clk.minute : 0;
     const rest = clk ? clk.rest : afterDom;
@@ -361,25 +420,45 @@ function parseRecurringPrefix(input) {
     };
   }
 
-  // 6. every <dow[,dow...]> [at] <clock> (e.g. every mon,wed 19:00 or every tue and thu 9am)
   if (hasEvery) {
-    const dows = new Set();
-    let cursor = s;
-    let first = true;
-    while (cursor.length > 0) {
-      const next = first ? cursor : cursor.replace(/^(?:,\s*(?:and\s+)?|\s+and\s+)/i, "");
-      if (!first && next === cursor) break;
-      const mDow = next.match(/^([a-zA-Z]+)(?=\s|,|$)/);
-      if (!mDow) break;
-      const dowNum = DOW_MAP[mDow[1].toLowerCase()];
-      if (dowNum === undefined) break;
-      dows.add(dowNum);
-      cursor = next.slice(mDow[0].length);
-      first = false;
-    }
-    if (dows.size > 0) {
-      const after = cursor.trimStart();
+    const firstMatch = s.match(/^([a-zA-Z]+)(?=\s|,|$|[|;])/);
+    const firstDow = firstMatch ? DOW_MAP[firstMatch[1].toLowerCase()] : undefined;
+    if (firstDow !== undefined) {
+      const dows = new Set([firstDow]);
+      let cursor = s.slice(firstMatch[0].length);
+
+      while (cursor.length > 0) {
+        const explicitSep = cursor.match(/^(?:\s*,\s*(?:and\s+)?|\s+and\s+)/i);
+        if (explicitSep) {
+          const afterSep = cursor.slice(explicitSep[0].length);
+          const mNext = afterSep.match(/^([a-zA-Z]+)(?=\s|,|$|[|;])/);
+          const nextDow = mNext ? DOW_MAP[mNext[1].toLowerCase()] : undefined;
+          if (nextDow === undefined) {
+            return {
+              error:
+                "Invalid weekday list in recurring schedule (e.g. `every mon,wed 19:00`).",
+            };
+          }
+          dows.add(nextDow);
+          cursor = afterSep.slice(mNext[0].length);
+          continue;
+        }
+
+        const spaceNext = cursor.match(/^\s+([a-zA-Z]+)(?=\s|,|$|[|;])/);
+        if (spaceNext) {
+          const nextDow = DOW_MAP[spaceNext[1].toLowerCase()];
+          if (nextDow !== undefined) {
+            dows.add(nextDow);
+            cursor = cursor.slice(spaceNext[0].length);
+            continue;
+          }
+        }
+        break;
+      }
+
+      const after = cursor.replace(/^;+/, "").trimStart();
       const clk = parseClockToken(after);
+      if (clk && clk.error) return clk;
       const hour = clk ? clk.hour : 9;
       const minute = clk ? clk.minute : 0;
       const rest = clk ? clk.rest : after;
@@ -402,8 +481,7 @@ function parseRecurringPrefix(input) {
 function parseAbsolutePrefix(input, nowMs) {
   const now = new Date(nowMs);
 
-  // 1. ISO date: YYYY-MM-DD [at] [clock]
-  const mDate = input.match(/^(\d{4})-(\d{2})-(\d{2})(?=\s|$|[|])/);
+  const mDate = input.match(/^(\d{4})-(\d{2})-(\d{2})(?=\s|$|[|,;])/);
   if (mDate) {
     const year = Number(mDate[1]);
     const month = Number(mDate[2]);
@@ -416,8 +494,9 @@ function parseAbsolutePrefix(input, nowMs) {
     ) {
       return { error: `Invalid calendar date \`${mDate[0]}\`.` };
     }
-    const after = input.slice(mDate[0].length).trimStart();
+    const after = input.slice(mDate[0].length).replace(/^[,;]+/, "").trimStart();
     const clk = parseClockToken(after);
+    if (clk && clk.error) return clk;
     const hour = clk ? clk.hour : 9;
     const minute = clk ? clk.minute : 0;
     const rest = clk ? clk.rest : after;
@@ -425,11 +504,11 @@ function parseAbsolutePrefix(input, nowMs) {
     return finalizeAbsolute(targetMs, nowMs, rest);
   }
 
-  // 2. tomorrow / tmr [at] [clock]
-  const mTmr = input.match(/^(?:tomorrow|tmr)(?=\s|$|[|])/i);
+  const mTmr = input.match(/^(?:tomorrow|tmr)(?=\s|$|[|,;])/i);
   if (mTmr) {
-    const after = input.slice(mTmr[0].length).trimStart();
+    const after = input.slice(mTmr[0].length).replace(/^[,;]+/, "").trimStart();
     const clk = parseClockToken(after);
+    if (clk && clk.error) return clk;
     const hour = clk ? clk.hour : 9;
     const minute = clk ? clk.minute : 0;
     const rest = clk ? clk.rest : after;
@@ -444,11 +523,11 @@ function parseAbsolutePrefix(input, nowMs) {
     return finalizeAbsolute(targetMs, nowMs, rest);
   }
 
-  // 3. today [at] <clock>
-  const mToday = input.match(/^today(?=\s|$|[|])/i);
+  const mToday = input.match(/^today(?=\s|$|[|,;])/i);
   if (mToday) {
-    const after = input.slice(mToday[0].length).trimStart();
+    const after = input.slice(mToday[0].length).replace(/^[,;]+/, "").trimStart();
     const clk = parseClockToken(after);
+    if (clk && clk.error) return clk;
     if (!clk) {
       return { error: "Specify a time after `today`, e.g. `today 18:30` or `today 9pm`." };
     }
@@ -460,20 +539,20 @@ function parseAbsolutePrefix(input, nowMs) {
       clk.minute,
       0
     );
-    if (targetMs <= nowMs) {
+    if (targetMs - nowMs < 1000) {
       return { error: "That time has already passed today (UTC)." };
     }
     return finalizeAbsolute(targetMs, nowMs, clk.rest);
   }
 
-  // 4. [next] <weekday> [at] [clock]
-  const mDow = input.match(/^(next\s+)?([a-zA-Z]+)(?=\s|$|[|])/i);
+  const mDow = input.match(/^(next\s+)?([a-zA-Z]+)(?=\s|$|[|,;])/i);
   if (mDow) {
     const dowNum = DOW_MAP[mDow[2].toLowerCase()];
     if (dowNum !== undefined) {
       const explicitNext = Boolean(mDow[1]);
-      const after = input.slice(mDow[0].length).trimStart();
+      const after = input.slice(mDow[0].length).replace(/^[,;]+/, "").trimStart();
       const clk = parseClockToken(after);
+      if (clk && clk.error) return clk;
       const hour = clk ? clk.hour : 9;
       const minute = clk ? clk.minute : 0;
       const rest = clk ? clk.rest : after;
@@ -489,7 +568,7 @@ function parseAbsolutePrefix(input, nowMs) {
           minute,
           0
         );
-        if (explicitNext || candidateToday <= nowMs) {
+        if (explicitNext || candidateToday - nowMs < 1000) {
           deltaDays = 7;
         }
       }
@@ -505,9 +584,9 @@ function parseAbsolutePrefix(input, nowMs) {
     }
   }
 
-  // 5. [at] <clock> (e.g. at 18:30, 18:30, 9pm)
   const clk = parseClockToken(input);
   if (clk) {
+    if (clk.error) return clk;
     let targetMs = Date.UTC(
       now.getUTCFullYear(),
       now.getUTCMonth(),
@@ -516,7 +595,7 @@ function parseAbsolutePrefix(input, nowMs) {
       clk.minute,
       0
     );
-    if (targetMs <= nowMs) {
+    if (targetMs - nowMs < 1000) {
       targetMs = Date.UTC(
         now.getUTCFullYear(),
         now.getUTCMonth(),
@@ -556,7 +635,6 @@ export function parseSchedulePrefix(input, nowMs, options) {
   const trimmed = String(input || "").trim();
   if (!trimmed) return null;
 
-  // Try recurring first (starts with every/daily/weekdays/weekends/monthly)
   const rec = parseRecurringPrefix(trimmed);
   if (rec) {
     if (rec.error) return rec;
@@ -566,11 +644,9 @@ export function parseSchedulePrefix(input, nowMs, options) {
     return rec;
   }
 
-  // Try relative duration
   const rel = parseRelativePrefix(trimmed, nowMs);
   if (rel) return rel;
 
-  // Try absolute date / clock
   const abs = parseAbsolutePrefix(trimmed, nowMs);
   if (abs) return abs;
 
@@ -579,8 +655,8 @@ export function parseSchedulePrefix(input, nowMs, options) {
 
 function stripLeadingTo(text) {
   const trimmed = String(text || "").trim();
-  const stripped = trimmed.replace(/^to\s+/i, "").trim();
-  return stripped.length > 0 ? stripped : trimmed;
+  if (/^to$/i.test(trimmed)) return "";
+  return trimmed.replace(/^to\s+/i, "").trim();
 }
 
 export function parseWhenAndMessage(input, nowMs, options) {
@@ -589,17 +665,13 @@ export function parseWhenAndMessage(input, nowMs, options) {
   if (pipeIdx >= 0) {
     const left = trimmed.slice(0, pipeIdx).trim();
     const right = trimmed.slice(pipeIdx + 1).trim();
-    const parsed = parseSchedulePrefix(left, nowMs, options);
-    if (!parsed) {
-      return { error: `Could not understand time \`${left}\`.` };
+    const parsedLeft = parseSchedulePrefix(left, nowMs, options);
+    if (parsedLeft && parsedLeft.error) {
+      return parsedLeft;
     }
-    if (parsed.error) return parsed;
-    if (parsed.rest.trim().length > 0) {
-      return {
-        error: `Unexpected extra text \`${parsed.rest.trim()}\` in time before \`|\`.`,
-      };
+    if (parsedLeft && parsedLeft.rest.trim().length === 0) {
+      return { schedule: parsedLeft, message: right };
     }
-    return { schedule: parsed, message: right };
   }
 
   const parsed = parseSchedulePrefix(trimmed, nowMs, options);
@@ -615,7 +687,7 @@ export function parseTargets(args, ctx) {
   const isDm = ctx.roomKind === "dm";
 
   if (isDm) {
-    const rest = trimmed.replace(/^me(?:\s+|$)/i, "").trim();
+    const rest = trimmed.replace(/^me(?:[,:;]+)?(?:\s+|$)/i, "").trim();
     return {
       targetMode: "self",
       targetIds: [senderId],
@@ -623,25 +695,22 @@ export function parseTargets(args, ctx) {
     };
   }
 
-  // Explicit "me"
-  if (/^me(?:\s+|$)/i.test(trimmed)) {
+  if (/^me(?:[,:;]+)?(?:\s+|$)/i.test(trimmed)) {
     return {
       targetMode: "self",
       targetIds: [senderId],
-      rest: trimmed.replace(/^me\s*/i, "").trim(),
+      rest: trimmed.replace(/^me(?:[,:;]+)?\s*/i, "").trim(),
     };
   }
 
-  // Explicit "everyone" / "@everyone" / "all" / "@all"
-  if (/^@?(?:everyone|all)(?:\s+|$)/i.test(trimmed)) {
+  if (/^@?(?:everyone|all)(?:[,:;]+)?(?:\s+|$|[|])/i.test(trimmed)) {
     return {
       targetMode: "everyone",
       targetIds: [],
-      rest: trimmed.replace(/^@?(?:everyone|all)\s*/i, "").trim(),
+      rest: trimmed.replace(/^@?(?:everyone|all)(?:[,:;]+)?\s*/i, "").trim(),
     };
   }
 
-  // Leading @mention token(s)
   if (trimmed.startsWith("@")) {
     const inboundMentions =
       ctx.message && Array.isArray(ctx.message.mentions)
@@ -660,7 +729,7 @@ export function parseTargets(args, ctx) {
         cursor = cursor.slice(sepMention[0].length);
         continue;
       }
-      cursor = cursor.trimStart();
+      cursor = cursor.replace(/^[,;:]+/, "").trimStart();
       break;
     }
 
@@ -672,39 +741,28 @@ export function parseTargets(args, ctx) {
     }
 
     const matched = [];
-    const used = new Set();
+    const seenMatched = new Set();
     for (const tok of tokens) {
       const tokLower = tok.toLowerCase();
+      const tokUserPart = jidUserPart(tok).toLowerCase();
       let found = null;
       for (const jid of inboundMentions) {
-        if (used.has(jid)) continue;
         const jidLower = jid.toLowerCase();
-        const userPart = jidLower.split("@")[0];
-        if (jidLower === tokLower || userPart === tokLower) {
+        const userPart = jidUserPart(jid).toLowerCase();
+        if (jidLower === tokLower || userPart === tokLower || userPart === tokUserPart) {
           found = jid;
           break;
         }
       }
       if (!found) {
-        // Fallback: WhatsApp display name might differ from JID/LID; pair next unused native mention
-        for (const jid of inboundMentions) {
-          if (!used.has(jid)) {
-            found = jid;
-            break;
-          }
-        }
+        return {
+          error: `Could not match \`@${tok}\` to a native @mention. Pick every recipient from the @mention menu.`,
+        };
       }
-      if (found) {
-        used.add(found);
+      if (!seenMatched.has(found)) {
+        seenMatched.add(found);
         matched.push(found);
       }
-    }
-
-    if (matched.length === 0) {
-      return {
-        error:
-          "Could not match @mention to a group participant. Pick them from the native @mention menu.",
-      };
     }
 
     return {
@@ -714,7 +772,6 @@ export function parseTargets(args, ctx) {
     };
   }
 
-  // Default: remind self
   return {
     targetMode: "self",
     targetIds: [senderId],
@@ -726,12 +783,8 @@ function canModifyReminder(sender, rem, roomKind) {
   if (roomKind === "dm") return true;
   if (!sender) return false;
   if (sender.is_admin) return true;
-  if (rem.createdById === sender.id) return true;
-  if (
-    rem.targetMode === "mentions" &&
-    Array.isArray(rem.targetIds) &&
-    rem.targetIds.includes(sender.id)
-  ) {
+  if (sameUserId(rem.createdById, sender.id)) return true;
+  if (rem.targetMode === "mentions" && listIncludesUser(rem.targetIds, sender.id)) {
     return true;
   }
   return false;
@@ -742,21 +795,78 @@ function canInteractWithFired(sender, fireRec, roomKind) {
   if (!sender) return false;
   if (sender.is_admin) return true;
   if (fireRec.targetMode === "everyone") return true;
-  if (fireRec.createdById === sender.id) return true;
-  if (Array.isArray(fireRec.targetIds) && fireRec.targetIds.includes(sender.id)) {
+  if (sameUserId(fireRec.createdById, sender.id)) return true;
+  if (listIncludesUser(fireRec.targetIds, sender.id)) {
     return true;
   }
   return false;
 }
 
-function allocReminderId(ctx) {
-  const raw = ctx.store.get("next_id");
-  const next = Number.isInteger(raw) && raw >= 1 ? raw : 1;
-  ctx.store.set("next_id", next + 1);
-  return next;
+function isEveryoneAdminOrCreator(sender, fireRec, roomKind) {
+  if (roomKind === "dm") return true;
+  if (!sender) return false;
+  return Boolean(sender.is_admin || sameUserId(fireRec.createdById, sender.id));
+}
+
+function makeNonce() {
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+}
+
+function reserveReminderRecord(ctx, buildRecord) {
+  const existingKeys = ctx.store.listKeys("rem:") || [];
+  let maxExisting = 0;
+  for (const k of existingKeys) {
+    const n = Number(k.slice(4));
+    if (Number.isSafeInteger(n) && n > maxExisting) {
+      maxExisting = n;
+    }
+  }
+
+  const rawNext = ctx.store.get("next_id");
+  const storedNext = Number.isInteger(rawNext) && rawNext >= 1 ? rawNext : 1;
+  let candidate = Math.max(storedNext, maxExisting + 1);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const nonce = makeNonce();
+    const id = candidate + attempt;
+    const key = "rem:" + id;
+    const rec = buildRecord(id, nonce);
+    ctx.store.set("next_id", id + 1);
+    ctx.store.set(key, rec);
+    const verify = ctx.store.get(key);
+    if (verify && verify.nonce === nonce) {
+      return rec;
+    }
+  }
+  throw new Error("Could not allocate a unique reminder ID due to concurrent updates.");
+}
+
+function isSafelyPrunableStale(rem, nowMs, graceMins) {
+  const touchedMs = Date.parse(rem.updatedAtIso || rem.createdAtIso || "");
+  if (!Number.isFinite(touchedMs) || nowMs - touchedMs < PRUNE_SAFETY_MS) {
+    return false;
+  }
+  if (rem.kind === "oneshot") {
+    const runAtMs = Date.parse(rem.runAtIso || "");
+    if (!Number.isFinite(runAtMs)) return false;
+    const expireMs = runAtMs + (graceMins * 60 + PRUNE_OVERDUE_BUFFER_SECS) * 1000;
+    return nowMs > expireMs;
+  }
+  return true;
 }
 
 function loadActiveReminders(ctx) {
+  const nowMs = Date.now();
+  const graceMins = clampConfigInt(ctx, "grace_window_mins", 60, 1, 10080);
+  const keys = ctx.store.listKeys("rem:") || [];
+  const records = [];
+  for (const key of keys) {
+    const rem = ctx.store.get(key);
+    if (rem) {
+      records.push({ key, rem });
+    }
+  }
+
   const jobs = ctx.schedule.list() || [];
   const jobMap = new Map();
   for (const j of jobs) {
@@ -765,12 +875,15 @@ function loadActiveReminders(ctx) {
     }
   }
 
-  const keys = ctx.store.listKeys("rem:") || [];
   const active = [];
-  for (const key of keys) {
-    const rem = ctx.store.get(key);
-    if (!rem || !rem.jobId || !jobMap.has(rem.jobId)) {
-      ctx.store.delete(key);
+  for (const { key, rem } of records) {
+    if (!rem.jobId || !jobMap.has(rem.jobId)) {
+      if (isSafelyPrunableStale(rem, nowMs, graceMins)) {
+        const current = ctx.store.get(key);
+        if (current && current.jobId === rem.jobId && current.gen === rem.gen) {
+          ctx.store.delete(key);
+        }
+      }
       continue;
     }
     const liveJob = jobMap.get(rem.jobId);
@@ -790,10 +903,10 @@ function loadActiveReminders(ctx) {
   return active;
 }
 
-function scheduleReminderJob(ctx, reminderId, schedule) {
+function scheduleReminderJob(ctx, reminderId, gen, schedule) {
   const graceMins = clampConfigInt(ctx, "grace_window_mins", 60, 1, 10080);
   const maxDelaySeconds = graceMins * 60;
-  const payload = { reminderId };
+  const payload = { reminderId, gen };
 
   if (schedule.kind === "recurring") {
     return ctx.schedule.cron(schedule.cronExpr, "remind", payload);
@@ -806,6 +919,47 @@ function scheduleReminderJob(ctx, reminderId, schedule) {
   return ctx.schedule.at(schedule.runAtIso, "remind", payload, {
     maxDelaySeconds,
   });
+}
+
+function createAndScheduleReminder(ctx, fields, schedule) {
+  const nowIso = new Date(Date.now()).toISOString();
+  const rem = reserveReminderRecord(ctx, (id, nonce) => ({
+    id,
+    nonce,
+    gen: 1,
+    kind: schedule.kind,
+    jobId: null,
+    text: fields.text,
+    scheduleLabel: schedule.scheduleLabel,
+    cronExpr: schedule.kind === "recurring" ? schedule.cronExpr : null,
+    runAtIso: schedule.kind === "oneshot" ? schedule.runAtIso : null,
+    targetMode: fields.targetMode,
+    targetIds: fields.targetIds,
+    createdById: fields.createdById,
+    createdByName: fields.createdByName,
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
+    fireSeq: 0,
+    snoozeOfId: fields.snoozeOfId || null,
+  }));
+
+  let jobId = null;
+  try {
+    jobId = scheduleReminderJob(ctx, rem.id, rem.gen, schedule);
+    rem.jobId = jobId;
+    ctx.store.set("rem:" + rem.id, rem);
+    return rem;
+  } catch (err) {
+    if (jobId) {
+      try {
+        ctx.schedule.cancel(jobId);
+      } catch (_ignore) {}
+    }
+    try {
+      ctx.store.delete("rem:" + rem.id);
+    } catch (_ignore) {}
+    throw err;
+  }
 }
 
 function formatTargetSummary(rem, roomKind) {
@@ -858,7 +1012,7 @@ function renderHelp(prefix) {
     `⏰ *Remind Me* (times are UTC)`,
     `• \`${prefix}remind [me|@user|everyone] <when> [to] <message>\``,
     `• \`${prefix}reminders [mine]\` (or \`${prefix}remind list [mine]\`)`,
-    `• \`${prefix}remind edit <id> <new when | new text | when | text>\``,
+    `• \`${prefix}remind edit <id> <new when> [| <new text>]\` or \`${prefix}remind edit <id> | <new text>\``,
     `• \`${prefix}remind cancel <id>\` (aliases: \`del\`, \`rm\`)`,
     ``,
     `Examples:`,
@@ -881,9 +1035,7 @@ function handleList(ctx, filterArg) {
   if (mineOnly && ctx.sender) {
     const uid = ctx.sender.id;
     list = list.filter(
-      (r) =>
-        r.createdById === uid ||
-        (Array.isArray(r.targetIds) && r.targetIds.includes(uid))
+      (r) => sameUserId(r.createdById, uid) || listIncludesUser(r.targetIds, uid)
     );
   }
 
@@ -907,7 +1059,8 @@ function handleList(ctx, filterArg) {
         ? `${r.scheduleLabel} (next: ${formatUtcTimestamp(r.nextRunAt)})`
         : formatUtcTimestamp(r.nextRunAt);
     const who = formatTargetSummary(r, ctx.roomKind);
-    lines.push(`${icon} #${r.id} — ${when}${who}: ${r.text}`);
+    const pausedTag = r.paused ? " [paused]" : "";
+    lines.push(`${icon} #${r.id} — ${when}${who}${pausedTag}: ${r.text}`);
   }
   ctx.reply(lines.join("\n"));
 }
@@ -926,7 +1079,6 @@ function handleCancel(ctx, idToken) {
     return;
   }
 
-  loadActiveReminders(ctx);
   const key = "rem:" + id;
   const rem = ctx.store.get(key);
   if (!rem) {
@@ -948,29 +1100,35 @@ function handleCancel(ctx, idToken) {
 }
 
 function handleEdit(ctx, restArgs) {
+  const usage = `Usage: \`${ctx.prefix}remind edit <id> <new when> [| <new text>]\` or \`${ctx.prefix}remind edit <id> | <new text>\``;
   const trimmed = String(restArgs || "").trim();
   const spaceIdx = trimmed.search(/\s/);
   if (spaceIdx < 0) {
-    ctx.reply(
-      `Usage: \`${ctx.prefix}remind edit <id> <new when | new text | new when | new text>\``
-    );
+    ctx.reply(usage);
     return;
   }
   const id = parseIdArg(trimmed.slice(0, spaceIdx));
   const body = trimmed.slice(spaceIdx + 1).trim();
   if (id === null || !body) {
-    ctx.reply(
-      `Usage: \`${ctx.prefix}remind edit <id> <new when | new text | new when | new text>\``
-    );
+    ctx.reply(usage);
     return;
   }
 
-  loadActiveReminders(ctx);
   const key = "rem:" + id;
   const rem = ctx.store.get(key);
-  if (!rem) {
+  if (!rem || !rem.jobId) {
     ctx.reply(`Reminder #${id} not found.`);
     return;
+  }
+  const nowMs = Date.now();
+  const graceMins = clampConfigInt(ctx, "grace_window_mins", 60, 1, 10080);
+  if (isSafelyPrunableStale(rem, nowMs, graceMins)) {
+    const jobs = ctx.schedule.list() || [];
+    if (!jobs.some((j) => j && j.id === rem.jobId)) {
+      ctx.store.delete(key);
+      ctx.reply(`Reminder #${id} has already expired.`);
+      return;
+    }
   }
   if (!canModifyReminder(ctx.sender, rem, ctx.roomKind)) {
     ctx.reply(
@@ -978,37 +1136,41 @@ function handleEdit(ctx, restArgs) {
     );
     return;
   }
-
-  const nowMs = getNowMs(ctx);
   let newSchedule = null;
   let newText = null;
 
   const pipeIdx = body.indexOf("|");
-  if (pipeIdx >= 0) {
+  if (pipeIdx === 0) {
+    const right = body.slice(1).trim();
+    if (!right) {
+      ctx.reply("Provide new message text after `|`.");
+      return;
+    }
+    newText = right;
+  } else if (pipeIdx > 0) {
     const left = body.slice(0, pipeIdx).trim();
     const right = body.slice(pipeIdx + 1).trim();
-    if (left) {
-      const parsed = parseSchedulePrefix(left, nowMs);
-      if (!parsed) {
-        ctx.reply(`Could not understand schedule \`${left}\`.`);
-        return;
-      }
-      if (parsed.error) {
-        ctx.reply(`⚠️ ${parsed.error}`);
-        return;
-      }
-      if (parsed.rest.trim().length > 0) {
-        ctx.reply(`Unexpected extra text \`${parsed.rest.trim()}\` in schedule before \`|\`.`);
-        return;
-      }
-      newSchedule = parsed;
-    }
-    if (right) {
-      newText = right;
-    }
-    if (!newSchedule && !newText) {
-      ctx.reply("Provide a new schedule, new message text, or both.");
+    const parsedLeft = parseSchedulePrefix(left, nowMs);
+    if (parsedLeft && parsedLeft.error) {
+      ctx.reply(`⚠️ ${parsedLeft.error}`);
       return;
+    }
+    if (parsedLeft && parsedLeft.rest.trim().length === 0) {
+      newSchedule = parsedLeft;
+      if (right) newText = right;
+    } else {
+      const parsedFull = parseSchedulePrefix(body, nowMs);
+      if (parsedFull && parsedFull.error) {
+        ctx.reply(`⚠️ ${parsedFull.error}`);
+        return;
+      }
+      if (parsedFull) {
+        newSchedule = parsedFull;
+        const tail = stripLeadingTo(parsedFull.rest);
+        if (tail.length > 0) newText = tail;
+      } else {
+        newText = body;
+      }
     }
   } else {
     const parsed = parseSchedulePrefix(body, nowMs);
@@ -1027,26 +1189,57 @@ function handleEdit(ctx, restArgs) {
     }
   }
 
+  if (newText && newText.length > MAX_TEXT_LEN) {
+    ctx.reply(`⚠️ Reminder text is too long (max ${MAX_TEXT_LEN} characters).`);
+    return;
+  }
+
+  const updated = {
+    ...rem,
+    updatedAtIso: new Date(nowMs).toISOString(),
+  };
+  if (newText) {
+    updated.text = newText;
+  }
+
   if (newSchedule) {
     const oldJobId = rem.jobId;
-    const newJobId = scheduleReminderJob(ctx, rem.id, newSchedule);
+    updated.gen = (rem.gen || 1) + 1;
+    updated.kind = newSchedule.kind;
+    updated.cronExpr = newSchedule.kind === "recurring" ? newSchedule.cronExpr : null;
+    updated.runAtIso = newSchedule.kind === "oneshot" ? newSchedule.runAtIso : null;
+    updated.scheduleLabel = newSchedule.scheduleLabel;
+    updated.jobId = null;
+
     if (oldJobId) {
       ctx.schedule.cancel(oldJobId);
     }
-    rem.jobId = newJobId;
-    rem.kind = newSchedule.kind;
-    rem.cronExpr = newSchedule.kind === "recurring" ? newSchedule.cronExpr : null;
-    rem.runAtIso = newSchedule.kind === "oneshot" ? newSchedule.runAtIso : null;
-    rem.scheduleLabel = newSchedule.scheduleLabel;
-  }
-  if (newText) {
-    rem.text = newText;
+    ctx.store.set(key, updated);
+    let newJobId = null;
+    try {
+      newJobId = scheduleReminderJob(ctx, updated.id, updated.gen, newSchedule);
+      updated.jobId = newJobId;
+      ctx.store.set(key, updated);
+    } catch (err) {
+      if (newJobId) {
+        try {
+          ctx.schedule.cancel(newJobId);
+        } catch (_ignore) {}
+      }
+      try {
+        ctx.store.delete(key);
+      } catch (_ignore) {}
+      throw err;
+    }
+  } else {
+    ctx.store.set(key, updated);
   }
 
-  ctx.store.set(key, rem);
   const whenSummary =
-    rem.kind === "recurring" ? rem.scheduleLabel : formatUtcTimestamp(rem.runAtIso);
-  ctx.reply(`✏️ Updated reminder #${rem.id} (${whenSummary}): "${rem.text}"`);
+    updated.kind === "recurring"
+      ? updated.scheduleLabel
+      : formatUtcTimestamp(updated.runAtIso);
+  ctx.reply(`✏️ Updated reminder #${updated.id} (${whenSummary}): "${updated.text}"`);
 }
 
 function handleCreate(ctx, args) {
@@ -1065,7 +1258,7 @@ function handleCreate(ctx, args) {
     return;
   }
 
-  const nowMs = getNowMs(ctx);
+  const nowMs = Date.now();
   const parsed = parseWhenAndMessage(targetRes.rest, nowMs);
   if (!parsed) {
     ctx.reply(
@@ -1077,35 +1270,30 @@ function handleCreate(ctx, args) {
     ctx.reply(`⚠️ ${parsed.error}`);
     return;
   }
-  if (!parsed.message || parsed.message.trim().length === 0) {
+  const cleanText = (parsed.message || "").trim();
+  if (!cleanText) {
     ctx.reply(
       `Please include a reminder message.\nExample: \`${ctx.prefix}remind in 30m take out laundry\`.`
     );
     return;
   }
+  if (cleanText.length > MAX_TEXT_LEN) {
+    ctx.reply(`⚠️ Reminder text is too long (max ${MAX_TEXT_LEN} characters).`);
+    return;
+  }
 
-  const id = allocReminderId(ctx);
   const schedule = parsed.schedule;
-  const jobId = scheduleReminderJob(ctx, id, schedule);
-
-  const rem = {
-    id,
-    kind: schedule.kind,
-    jobId,
-    text: parsed.message.trim(),
-    scheduleLabel: schedule.scheduleLabel,
-    cronExpr: schedule.kind === "recurring" ? schedule.cronExpr : null,
-    runAtIso: schedule.kind === "oneshot" ? schedule.runAtIso : null,
-    targetMode: targetRes.targetMode,
-    targetIds: targetRes.targetIds,
-    createdById: ctx.sender ? ctx.sender.id : "unknown",
-    createdByName: ctx.sender ? ctx.sender.name : "Someone",
-    createdAtIso: new Date(nowMs).toISOString(),
-    fireSeq: 0,
-    snoozeOfId: null,
-  };
-
-  ctx.store.set("rem:" + id, rem);
+  const rem = createAndScheduleReminder(
+    ctx,
+    {
+      text: cleanText,
+      targetMode: targetRes.targetMode,
+      targetIds: targetRes.targetIds,
+      createdById: ctx.sender ? ctx.sender.id : "unknown",
+      createdByName: ctx.sender ? ctx.sender.name : "Someone",
+    },
+    schedule
+  );
 
   const whenText =
     schedule.kind === "recurring"
@@ -1127,9 +1315,23 @@ function handleCreate(ctx, args) {
 
   const icon = schedule.kind === "recurring" ? "🔁" : "⏰";
   ctx.reply(
-    `${icon} Reminder #${id} set${targetNote} — ${whenText}: "${rem.text}"`,
+    `${icon} Reminder #${rem.id} set${targetNote} — ${whenText}: "${rem.text}"`,
     replyOpts
   );
+}
+
+function looksLikeReminderReplyAttempt(raw) {
+  const normalized = raw.toLowerCase().replace(/[.!?,]+$/, "").trim();
+  if (ACK_WORDS.has(normalized)) return true;
+  if (/^snooze(?:\s|$)/i.test(normalized)) return true;
+  if (
+    /^(?:in\s+\d|\d+\s*(?:s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|am|pm)\b|\d{1,2}:\d{2}|at\s+\d|tomorrow\b|tmr\b|today\b|every\b|daily\b|monthly\b)/i.test(
+      normalized
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export default {
@@ -1178,7 +1380,16 @@ export default {
     const key = "rem:" + id;
     const rem = ctx.store.get(key);
     if (!rem) return;
-    if (rem.jobId && job.id && rem.jobId !== job.id) return;
+    if (
+      typeof job.payload.gen === "number" &&
+      typeof rem.gen === "number" &&
+      rem.gen !== job.payload.gen
+    ) {
+      return;
+    }
+    if (rem.jobId && job.id && rem.jobId !== job.id) {
+      return;
+    }
 
     const nowMs = Date.now();
     let overdueSecs = 0;
@@ -1224,26 +1435,75 @@ export default {
   },
 
   onReply(ctx, session, message) {
+    const raw = String((message && message.text) || "").trim();
+    if (!raw) return;
+
     const sessionId = session && session.id ? session.id : "";
     const fireRec = ctx.store.get(sessionId);
     if (!fireRec) {
-      ctx.reply("This reminder has already been acknowledged or expired.");
+      if (looksLikeReminderReplyAttempt(raw)) {
+        ctx.reply("This reminder has already been acknowledged or expired.");
+      }
       return;
+    }
+
+    const normalizedAck = raw.toLowerCase().replace(/[.!?,]+$/, "").trim();
+    const isAck = ACK_WORDS.has(normalizedAck);
+    const strippedPunct = raw.replace(/[.!?,]+$/, "").trim();
+    const isBareSnooze = /^snooze$/i.test(strippedPunct);
+    const isExplicitSnooze = /^snooze\s+/i.test(strippedPunct);
+
+    const nowMs = Date.now();
+    let schedule = null;
+    if (!isAck && !isBareSnooze) {
+      const snoozeInput = isExplicitSnooze
+        ? strippedPunct.replace(/^snooze\s+/i, "").trim()
+        : strippedPunct;
+      const parsed = parseSchedulePrefix(snoozeInput, nowMs, { oneShotOnly: true });
+      if (parsed && parsed.error) {
+        if (!canInteractWithFired(ctx.sender, fireRec, ctx.roomKind)) {
+          ctx.reply(
+            "🔒 Only the reminder recipient, creator, or a Room Admin can snooze or acknowledge it."
+          );
+          return;
+        }
+        ctx.reply(`⚠️ ${parsed.error}`);
+        return;
+      }
+      if (parsed && parsed.rest.trim().length === 0) {
+        schedule = parsed;
+      } else if (isExplicitSnooze) {
+        if (!canInteractWithFired(ctx.sender, fireRec, ctx.roomKind)) {
+          ctx.reply(
+            "🔒 Only the reminder recipient, creator, or a Room Admin can snooze or acknowledge it."
+          );
+          return;
+        }
+        ctx.reply(
+          "Could not understand snooze time. Try e.g. `snooze 15m`, `snooze 2h`, or `snooze tomorrow 09:00`."
+        );
+        return;
+      } else {
+        return;
+      }
     }
 
     if (!canInteractWithFired(ctx.sender, fireRec, ctx.roomKind)) {
-      ctx.reply("🔒 Only the reminder recipient, creator, or a Room Admin can snooze or acknowledge it.");
+      ctx.reply(
+        "🔒 Only the reminder recipient, creator, or a Room Admin can snooze or acknowledge it."
+      );
       return;
     }
 
-    const raw = String((message && message.text) || "").trim();
-    if (!raw) {
-      ctx.reply("Reply with a duration/time (e.g. `15m`, `tomorrow 09:00`), `snooze`, or `done`.");
-      return;
-    }
-
-    const normalizedAck = raw.toLowerCase().replace(/[.!]+$/, "").trim();
-    if (ACK_WORDS.has(normalizedAck)) {
+    if (isAck) {
+      if (
+        fireRec.targetMode === "everyone" &&
+        !isEveryoneAdminOrCreator(ctx.sender, fireRec, ctx.roomKind)
+      ) {
+        const who = ctx.sender ? ctx.sender.name : "you";
+        ctx.reply(`✅ Noted for ${who} (reminder #${fireRec.reminderId} stays open for others).`);
+        return;
+      }
       ctx.store.delete(sessionId);
       if (fireRec.kind === "recurring") {
         ctx.reply(
@@ -1255,9 +1515,7 @@ export default {
       return;
     }
 
-    const nowMs = getNowMs(ctx);
-    let schedule = null;
-    if (/^snooze$/i.test(raw)) {
+    if (isBareSnooze) {
       const defaultMins = clampConfigInt(ctx, "default_snooze_mins", 15, 1, 10080);
       const delaySeconds = defaultMins * 60;
       const runAtIso = new Date(nowMs + delaySeconds * 1000).toISOString();
@@ -1268,26 +1526,6 @@ export default {
         runAtIso,
         scheduleLabel: formatUtcTimestamp(runAtIso),
       };
-    } else {
-      const snoozeInput = /^snooze\s+/i.test(raw) ? raw.replace(/^snooze\s+/i, "").trim() : raw;
-      const parsed = parseSchedulePrefix(snoozeInput, nowMs, { oneShotOnly: true });
-      if (!parsed) {
-        ctx.reply(
-          "Could not understand reply. Reply with a time/duration (e.g. `15m`, `2h`, `tomorrow 09:00`), `snooze`, or `done`."
-        );
-        return;
-      }
-      if (parsed.error) {
-        ctx.reply(`⚠️ ${parsed.error}`);
-        return;
-      }
-      if (parsed.rest.trim().length > 0) {
-        ctx.reply(
-          "Reply with only a snooze time/duration (e.g. `15m`, `snooze 1h`), or `done`."
-        );
-        return;
-      }
-      schedule = parsed;
     }
 
     const active = loadActiveReminders(ctx);
@@ -1299,28 +1537,28 @@ export default {
       return;
     }
 
-    const newId = allocReminderId(ctx);
-    const jobId = scheduleReminderJob(ctx, newId, schedule);
-    const newRem = {
-      id: newId,
-      kind: "oneshot",
-      jobId,
-      text: fireRec.text,
-      scheduleLabel: schedule.scheduleLabel,
-      cronExpr: null,
-      runAtIso: schedule.runAtIso,
-      targetMode: fireRec.targetMode,
-      targetIds: fireRec.targetIds || [],
-      createdById: fireRec.createdById,
-      createdByName: fireRec.createdByName,
-      createdAtIso: new Date(nowMs).toISOString(),
-      fireSeq: 0,
-      snoozeOfId: fireRec.reminderId,
-    };
-    ctx.store.set("rem:" + newId, newRem);
+    const personalSnooze =
+      fireRec.targetMode === "everyone" &&
+      !isEveryoneAdminOrCreator(ctx.sender, fireRec, ctx.roomKind);
+    const senderId = ctx.sender ? ctx.sender.id : fireRec.createdById;
+    const senderName = ctx.sender ? ctx.sender.name : fireRec.createdByName;
 
+    const newRem = createAndScheduleReminder(
+      ctx,
+      {
+        text: fireRec.text,
+        targetMode: personalSnooze ? "self" : fireRec.targetMode,
+        targetIds: personalSnooze ? [senderId] : fireRec.targetIds || [],
+        createdById: senderId,
+        createdByName: senderName,
+        snoozeOfId: fireRec.reminderId,
+      },
+      schedule
+    );
+
+    const scopeNote = personalSnooze ? " for you" : "";
     ctx.reply(
-      `💤 Snoozed #${fireRec.reminderId} as #${newId} — ${formatUtcTimestamp(
+      `💤 Snoozed #${fireRec.reminderId}${scopeNote} as #${newRem.id} — ${formatUtcTimestamp(
         schedule.runAtIso
       )} (in ${formatDurationShort(schedule.delaySeconds)}).`
     );
