@@ -2,14 +2,45 @@
   "id": "chores",
   "name": "Family Chores",
   "version": "0.1.0",
-  "description": "Track, assign, and rotate household chores.",
+  "description": "Track, assign, rotate, and schedule reminders for household chores.",
   "entry": "index.js",
   "room_scope": "any",
-  "commands": [],
-  "config": [],
+  "commands": [
+    {
+      "name": "chore",
+      "description": "Add, complete, rotate, schedule, and manage household chores",
+      "usage": "<add|list|mine|done|undo|skip|claim|assign|schedule|pause|resume|delete|info|history|nudge|digest|members|link|help> [args]"
+    },
+    {
+      "name": "chores",
+      "description": "Show active household chores (shortcut for chore list)",
+      "usage": "[all|overdue|mine]"
+    }
+  ],
+  "config": [
+    {
+      "key": "utc_offset",
+      "type": "string",
+      "description": "Room UTC offset for due dates and digests (e.g. +07:00, -05:00)",
+      "default": "+00:00"
+    },
+    {
+      "key": "admins_only_manage",
+      "type": "boolean",
+      "description": "Restrict adding, editing, deleting, and digest settings to Room Admins",
+      "default": false
+    },
+    {
+      "key": "history_limit",
+      "type": "number",
+      "description": "Maximum completion history entries kept per room",
+      "default": 50
+    }
+  ],
   "requires": {
-    "platform": ["send_text", "reply"],
+    "platform": ["send_text", "reply", "mentions"],
     "store": true,
-    "scheduler": true
+    "scheduler": true,
+    "hooks": ["on_reaction"]
   }
 }
