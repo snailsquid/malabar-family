@@ -2,11 +2,51 @@
   "id": "to-buy",
   "name": "To Buy",
   "version": "0.1.0",
-  "description": "Shared family grocery and shopping list.",
+  "description": "Shared family grocery and shopping list with store tags, quoted-reply check-off, and staples.",
   "entry": "index.js",
   "room_scope": "any",
-  "commands": [],
-  "config": [],
+  "commands": [
+    {
+      "name": "buy",
+      "description": "Add item(s) to the shopping list, or view the list if empty",
+      "usage": "[#tag] <item>[, <item>...]"
+    },
+    {
+      "name": "tobuy",
+      "description": "View, filter, or manage the shopping list",
+      "usage": "[#tag | bought | all | edit <id> <text> | tag <id> [tag] | rm <ids> | unbuy <ids> | clear | wipe]"
+    },
+    {
+      "name": "bought",
+      "description": "Mark item(s), a #tag, or all items as bought",
+      "usage": "<ids/names | #tag | all>"
+    },
+    {
+      "name": "staples",
+      "description": "View, manage, and refill recurring grocery staples",
+      "usage": "[add <items> | rm <ids/names> | load [ids|#tag]]"
+    }
+  ],
+  "config": [
+    {
+      "key": "bought_retention_hours",
+      "type": "number",
+      "description": "Hours to keep recently bought items before auto-cleanup (0 disables auto-cleanup)",
+      "default": 48
+    },
+    {
+      "key": "show_added_by",
+      "type": "boolean",
+      "description": "Show who added each item in list views",
+      "default": false
+    },
+    {
+      "key": "list_session_hours",
+      "type": "number",
+      "description": "Hours a posted list or staples message accepts quoted replies",
+      "default": 168
+    }
+  ],
   "requires": {
     "platform": ["send_text", "reply"],
     "store": true
