@@ -3,7 +3,7 @@ const MAX_BOUGHT = 200;
 const MAX_STAPLES = 100;
 const MAX_ITEM_LEN = 160;
 const MAX_TAG_LEN = 24;
-const TAG_RE = /^[a-z0-9_-]{1,24}$/;
+const TAG_RE = /^(?![0-9]+$)[a-z0-9_-]{1,24}$/;
 const RESERVED_TOBUY = new Set([
   "bought",
   "all",
@@ -37,24 +37,37 @@ function senderName(ctx) {
   return (ctx.sender && ctx.sender.name) || "Someone";
 }
 
+function parseFiniteNumber(val) {
+  if (val === undefined || val === null || val === "" || typeof val === "boolean") {
+    return NaN;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : NaN;
+}
+
 function getConfig(ctx) {
-  const rawRetention = Number(ctx.config.get("bought_retention_hours"));
-  const boughtRetentionHours =
-    Number.isFinite(rawRetention) && rawRetention >= 0 ? rawRetention : 48;
+  const rawRetention = parseFiniteNumber(ctx.config.get("bought_retention_hours"));
+  const boughtRetentionHours = rawRetention >= 0 ? rawRetention : 48;
 
   const showAddedBy = Boolean(ctx.config.get("show_added_by"));
 
-  const rawSessionHours = Number(ctx.config.get("list_session_hours"));
+  const rawSessionHours = parseFiniteNumber(ctx.config.get("list_session_hours"));
   const clampedHours =
-    Number.isFinite(rawSessionHours) && rawSessionHours > 0
-      ? Math.min(8760, Math.max(1, rawSessionHours))
-      : 168;
+    rawSessionHours > 0 ? Math.min(8760, Math.max(1, rawSessionHours)) : 168;
 
   return {
     boughtRetentionHours,
     showAddedBy,
     listSessionSecs: Math.round(clampedHours * 3600),
   };
+}
+
+function parseIdToken(raw) {
+  const s = String(raw || "").trim();
+  const m = s.match(/^#?(\d+)$/);
+  if (!m) return null;
+  const id = Number(m[1]);
+  return Number.isSafeInteger(id) && id >= 1 ? id : null;
 }
 
 function normalizeTag(raw) {
@@ -68,10 +81,17 @@ function normalizeTag(raw) {
   return stripped;
 }
 
+function invalidTagMessage(rawTag) {
+  return `Invalid tag "${rawTag}". Use 1–${MAX_TAG_LEN} letters, digits, "-" or "_" (cannot be numbers only).`;
+}
+
 function extractInlineTag(chunk) {
   let found = null;
   let invalid = null;
   const cleaned = chunk.replace(/(^|\s)#([^\s]+)/g, (match, lead, rawTag) => {
+    if (/^\d+$/.test(rawTag)) {
+      return match;
+    }
     const valid = normalizeTag(rawTag);
     if (!valid) {
       invalid = "#" + rawTag;
@@ -96,13 +116,13 @@ function parseItemBatch(raw, defaultTag = null) {
   }
 
   let batchTag = null;
-  const leadMatch = input.match(/^#([^\s,]+)(?:\s+([\s\S]*))?$/);
-  if (leadMatch) {
+  const leadMatch = input.match(/^#([^\s,]+)(?:[\s,]+([\s\S]*))?$/);
+  if (leadMatch && !/^\d+$/.test(leadMatch[1])) {
     const valid = normalizeTag(leadMatch[1]);
     if (!valid) {
       return {
         items: [],
-        error: `Invalid tag "#${leadMatch[1]}". Use 1–${MAX_TAG_LEN} letters, digits, "-" or "_".`,
+        error: invalidTagMessage("#" + leadMatch[1]),
       };
     }
     batchTag = valid;
@@ -117,6 +137,7 @@ function parseItemBatch(raw, defaultTag = null) {
 
   const parts = input.split(/[\n,]+/);
   const items = [];
+  const seenKeys = new Set();
   for (const part of parts) {
     const trimmed = part.trim();
     if (!trimmed) continue;
@@ -124,16 +145,28 @@ function parseItemBatch(raw, defaultTag = null) {
     if (invalidTag) {
       return {
         items: [],
-        error: `Invalid tag "${invalidTag}". Use 1–${MAX_TAG_LEN} letters, digits, "-" or "_".`,
+        error: invalidTagMessage(invalidTag),
       };
     }
-    if (!text) continue;
+    if (!text) {
+      if (tag) {
+        return {
+          items: [],
+          error: `Tag "#${tag}" has no item text. Put #${tag} before the items or next to an item.`,
+        };
+      }
+      continue;
+    }
     if (text.length > MAX_ITEM_LEN) {
       return {
         items: [],
         error: `Item is too long (max ${MAX_ITEM_LEN} chars): "${text.slice(0, 40)}..."`,
       };
     }
+    const key = norm(text);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
     const effectiveTag = tag || batchTag || defaultTag || null;
     items.push({
       text,
@@ -215,13 +248,15 @@ function fmtItemRef(item) {
 }
 
 function resolveTargets(items, rawQuery) {
-  const trimmed = cleanText(rawQuery);
+  const trimmed = String(rawQuery || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   if (!trimmed) {
-    return { matched: [], notFound: [], ambiguous: [] };
+    return { matched: [], notFound: [], notFoundRaw: [], ambiguous: [] };
   }
 
   let queries;
-  if (/^\d+(?:[\s,]+\d+)*$/.test(trimmed)) {
+  if (/^#?\d+(?:[\s,]+#?\d+)*$/.test(trimmed)) {
     queries = trimmed.split(/[\s,]+/).filter(Boolean);
   } else {
     queries = trimmed
@@ -233,11 +268,12 @@ function resolveTargets(items, rawQuery) {
   const seen = new Set();
   const matched = [];
   const notFound = [];
+  const notFoundRaw = [];
   const ambiguous = [];
 
   for (const q of queries) {
-    if (/^\d+$/.test(q)) {
-      const id = Number(q);
+    const id = parseIdToken(q);
+    if (id !== null) {
       const hit = items.find((i) => i.id === id);
       if (hit) {
         if (!seen.has(hit.id)) {
@@ -245,7 +281,8 @@ function resolveTargets(items, rawQuery) {
           matched.push(hit);
         }
       } else {
-        notFound.push("#" + q);
+        notFound.push("#" + id);
+        notFoundRaw.push("#" + id);
       }
       continue;
     }
@@ -260,7 +297,10 @@ function resolveTargets(items, rawQuery) {
       continue;
     }
 
-    const sub = items.filter((i) => norm(i.text).includes(qNorm));
+    const sub =
+      qNorm.length >= 3
+        ? items.filter((i) => norm(i.text).includes(qNorm))
+        : [];
     if (sub.length === 1) {
       if (!seen.has(sub[0].id)) {
         seen.add(sub[0].id);
@@ -270,23 +310,28 @@ function resolveTargets(items, rawQuery) {
       ambiguous.push({ query: q, matches: sub });
     } else {
       notFound.push(`"${q}"`);
+      notFoundRaw.push(q);
     }
   }
 
-  return { matched, notFound, ambiguous };
+  return { matched, notFound, notFoundRaw, ambiguous };
 }
 
 function addItemsToState(state, parsedItems, who, now) {
   const added = [];
   const restored = [];
   const skipped = [];
+  const skippedIds = new Set();
   let capReached = false;
 
   for (const entry of parsedItems) {
     const key = norm(entry.text);
     const existingActive = state.active.find((i) => norm(i.text) === key);
     if (existingActive) {
-      skipped.push(existingActive);
+      if (!skippedIds.has(existingActive.id)) {
+        skippedIds.add(existingActive.id);
+        skipped.push(existingActive);
+      }
       continue;
     }
 
@@ -332,6 +377,9 @@ function formatAddSummary(result, activeCount) {
   if (result.restored.length > 0) {
     lines.push(`🔄 Re-added ${result.restored.map(fmtItemRef).join(", ")}`);
   }
+  if (lines.length > 0) {
+    lines[lines.length - 1] += ` (${activeCount} to buy)`;
+  }
   if (result.skipped.length > 0) {
     lines.push(
       `Already on list: ${result.skipped.map((i) => `#${i.id} ${i.text}`).join(", ")}`
@@ -339,9 +387,6 @@ function formatAddSummary(result, activeCount) {
   }
   if (result.capReached) {
     lines.push(`⚠️ Active list cap reached (${MAX_ACTIVE} items). Check off or remove items first.`);
-  }
-  if (result.added.length > 0 || result.restored.length > 0) {
-    lines[lines.length - 1] += ` (${activeCount} to buy)`;
   }
   return lines.join("\n");
 }
@@ -351,6 +396,8 @@ function markItemsBought(state, itemsToBuy, who, now) {
   const moved = [];
   state.active = state.active.filter((item) => {
     if (idSet.has(item.id)) {
+      const key = norm(item.text);
+      state.bought = state.bought.filter((b) => norm(b.text) !== key);
       const boughtItem = {
         id: item.id,
         text: item.text,
@@ -386,20 +433,24 @@ function formatAmbiguous(ambiguous) {
 }
 
 function handleBuyCheckoff(ctx, state, rawQuery, opts = {}) {
-  const trimmed = cleanText(rawQuery);
+  const trimmed = String(rawQuery || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   if (!trimmed) {
     ctx.reply(`Usage: \`${ctx.prefix}bought <ids/names | #tag | all>\``);
     return;
   }
+
+  const pool = opts.filterTag
+    ? state.active.filter((i) => i.tag === opts.filterTag)
+    : state.active;
 
   let toBuy = [];
   let notFound = [];
   let ambiguous = [];
 
   if (trimmed.toLowerCase() === "all") {
-    toBuy = opts.filterTag
-      ? state.active.filter((i) => i.tag === opts.filterTag)
-      : state.active.slice();
+    toBuy = pool.slice();
     if (toBuy.length === 0) {
       ctx.reply(
         opts.filterTag
@@ -408,10 +459,10 @@ function handleBuyCheckoff(ctx, state, rawQuery, opts = {}) {
       );
       return;
     }
-  } else if (/^#[^\s,]+$/.test(trimmed)) {
+  } else if (/^#[^\s,]+$/.test(trimmed) && parseIdToken(trimmed) === null) {
     const tag = normalizeTag(trimmed);
     if (!tag) {
-      ctx.reply(`Invalid tag "${trimmed}".`);
+      ctx.reply(invalidTagMessage(trimmed));
       return;
     }
     toBuy = state.active.filter((i) => i.tag === tag);
@@ -420,7 +471,7 @@ function handleBuyCheckoff(ctx, state, rawQuery, opts = {}) {
       return;
     }
   } else {
-    const res = resolveTargets(state.active, trimmed);
+    const res = resolveTargets(pool, trimmed);
     toBuy = res.matched;
     notFound = res.notFound;
     ambiguous = res.ambiguous;
@@ -432,7 +483,7 @@ function handleBuyCheckoff(ctx, state, rawQuery, opts = {}) {
       lines.push(formatAmbiguous(ambiguous));
     } else if (opts.fromReply) {
       lines.push(
-        `Couldn't match "${trimmed}". Reply with item numbers/names (e.g. 1 3), + item, - 2, or undo 1.`
+        `Couldn't match "${cleanText(trimmed)}". Reply with item numbers/names (e.g. 1 3), + item, - 2, or undo 1.`
       );
     } else {
       lines.push(`No matching active item(s): ${notFound.join(", ")}.`);
@@ -457,13 +508,14 @@ function handleBuyCheckoff(ctx, state, rawQuery, opts = {}) {
 }
 
 function handleRemove(ctx, state, rawQuery) {
-  const trimmed = cleanText(rawQuery);
+  const trimmed = String(rawQuery || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   if (!trimmed) {
     ctx.reply(`Usage: \`${ctx.prefix}tobuy rm <ids/names>\``);
     return;
   }
 
-  // Search active first, then fall back to recently bought for unmatched tokens.
   const activeRes = resolveTargets(state.active, trimmed);
   const removed = [];
   const activeIds = new Set(activeRes.matched.map((i) => i.id));
@@ -479,11 +531,8 @@ function handleRemove(ctx, state, rawQuery) {
 
   let remainingNotFound = [];
   const ambiguous = activeRes.ambiguous.slice();
-  if (activeRes.notFound.length > 0) {
-    const fallbackQuery = activeRes.notFound
-      .map((s) => s.replace(/^#/, "").replace(/^"|"$/g, ""))
-      .join(", ");
-    const boughtRes = resolveTargets(state.bought, fallbackQuery);
+  if (activeRes.notFoundRaw.length > 0) {
+    const boughtRes = resolveTargets(state.bought, activeRes.notFoundRaw.join("\n"));
     const boughtIds = new Set(boughtRes.matched.map((i) => i.id));
     if (boughtIds.size > 0) {
       state.bought = state.bought.filter((i) => {
@@ -522,7 +571,9 @@ function handleRemove(ctx, state, rawQuery) {
 }
 
 function handleUnbuy(ctx, state, rawQuery) {
-  const trimmed = cleanText(rawQuery);
+  const trimmed = String(rawQuery || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   if (!trimmed) {
     ctx.reply(`Usage: \`${ctx.prefix}tobuy unbuy <ids/names>\``);
     return;
@@ -652,7 +703,7 @@ function postShoppingList(ctx, state, cfg, opts = {}) {
     lines.push(`_${bought.length} recently bought — \`${ctx.prefix}tobuy bought\` to view_`);
   }
 
-  if (active.length > 0 || filterTag) {
+  if (active.length > 0 || filterTag || (includeBought && bought.length > 0)) {
     lines.push(
       `_Reply: numbers/names to check off · + item · - id · undo id_`
     );
@@ -720,17 +771,19 @@ function handleStaplesLoad(ctx, state, rawFilter, fromReply = false) {
     return;
   }
 
-  const trimmed = cleanText(rawFilter);
+  const trimmed = String(rawFilter || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   let chosen = [];
   let notFound = [];
   let ambiguous = [];
 
   if (!trimmed || trimmed.toLowerCase() === "all") {
     chosen = state.staples.slice();
-  } else if (/^#[^\s,]+$/.test(trimmed)) {
+  } else if (/^#[^\s,]+$/.test(trimmed) && parseIdToken(trimmed) === null) {
     const tag = normalizeTag(trimmed);
     if (!tag) {
-      ctx.reply(`Invalid tag "${trimmed}".`);
+      ctx.reply(invalidTagMessage(trimmed));
       return;
     }
     chosen = state.staples.filter((s) => s.tag === tag);
@@ -750,7 +803,7 @@ function handleStaplesLoad(ctx, state, rawFilter, fromReply = false) {
       ctx.reply(formatAmbiguous(ambiguous));
     } else if (fromReply) {
       ctx.reply(
-        `Couldn't match "${trimmed}". Reply with staple numbers (e.g. 1 3), a #tag, or "all".`
+        `Couldn't match "${cleanText(trimmed)}". Reply with staple numbers (e.g. 1 3), a #tag, or "all".`
       );
     } else {
       ctx.reply(`No matching staple(s): ${notFound.join(", ")}.`);
@@ -764,7 +817,9 @@ function handleStaplesLoad(ctx, state, rawFilter, fromReply = false) {
     hasExplicitTag: Boolean(s.tag),
   }));
   const addRes = addItemsToState(state, batch, senderName(ctx), Date.now());
-  saveState(ctx, state);
+  if (addRes.added.length > 0 || addRes.restored.length > 0) {
+    saveState(ctx, state);
+  }
 
   const lines = [formatAddSummary(addRes, state.active.length)];
   if (notFound.length > 0) lines.push(`Not found: ${notFound.join(", ")}`);
@@ -777,6 +832,13 @@ function splitFirstToken(args) {
   if (!trimmed) return ["", ""];
   const m = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/);
   return m ? [m[1], (m[2] || "").trim()] : [trimmed, ""];
+}
+
+function hasKnownTag(state, tag) {
+  return (
+    state.active.some((i) => i.tag === tag) ||
+    state.bought.some((i) => i.tag === tag)
+  );
 }
 
 export default {
@@ -801,7 +863,9 @@ export default {
       }
 
       const res = addItemsToState(state, items, senderName(ctx), Date.now());
-      saveState(ctx, state);
+      if (res.added.length > 0 || res.restored.length > 0) {
+        saveState(ctx, state);
+      }
       ctx.reply(formatAddSummary(res, state.active.length));
     },
 
@@ -824,8 +888,12 @@ export default {
       if (first.startsWith("#")) {
         const tag = normalizeTag(first);
         if (!tag) {
+          ctx.reply(invalidTagMessage(first));
+          return;
+        }
+        if (rest) {
           ctx.reply(
-            `Invalid tag "${first}". Use 1–${MAX_TAG_LEN} letters, digits, "-" or "_".`
+            `To add items under #${tag}, run \`${ctx.prefix}buy #${tag} ${rest}\`.`
           );
           return;
         }
@@ -857,11 +925,11 @@ export default {
 
         case "edit": {
           const [idTok, newRaw] = splitFirstToken(rest);
-          if (!/^\d+$/.test(idTok) || !newRaw) {
+          const id = parseIdToken(idTok);
+          if (id === null || !newRaw) {
             ctx.reply(`Usage: \`${ctx.prefix}tobuy edit <id> <new text> [#tag]\``);
             return;
           }
-          const id = Number(idTok);
           const item = state.active.find((i) => i.id === id);
           if (!item) {
             const inBought = state.bought.find((i) => i.id === id);
@@ -874,9 +942,7 @@ export default {
           }
           const { text, tag, invalidTag } = extractInlineTag(newRaw);
           if (invalidTag) {
-            ctx.reply(
-              `Invalid tag "${invalidTag}". Use 1–${MAX_TAG_LEN} letters, digits, "-" or "_".`
-            );
+            ctx.reply(invalidTagMessage(invalidTag));
             return;
           }
           if (!text) {
@@ -903,11 +969,11 @@ export default {
 
         case "tag": {
           const [idTok, rawTag] = splitFirstToken(rest);
-          if (!/^\d+$/.test(idTok)) {
+          const id = parseIdToken(idTok);
+          if (id === null) {
             ctx.reply(`Usage: \`${ctx.prefix}tobuy tag <id> [tag]\``);
             return;
           }
-          const id = Number(idTok);
           const item =
             state.active.find((i) => i.id === id) ||
             state.bought.find((i) => i.id === id);
@@ -923,9 +989,7 @@ export default {
           }
           const newTag = normalizeTag(rawTag);
           if (!newTag) {
-            ctx.reply(
-              `Invalid tag "${rawTag}". Use 1–${MAX_TAG_LEN} letters, digits, "-" or "_".`
-            );
+            ctx.reply(invalidTagMessage(rawTag));
             return;
           }
           item.tag = newTag;
@@ -999,7 +1063,7 @@ export default {
         default: {
           if (!rest) {
             const tag = normalizeTag(first);
-            if (tag && !RESERVED_TOBUY.has(tag)) {
+            if (tag && !RESERVED_TOBUY.has(tag) && hasKnownTag(state, tag)) {
               postShoppingList(ctx, state, cfg, { filterTag: tag });
               return;
             }
@@ -1035,13 +1099,17 @@ export default {
         }
         const added = [];
         const skipped = [];
+        const skippedIds = new Set();
         let capReached = false;
         const who = senderName(ctx);
         const now = Date.now();
         for (const entry of items) {
           const existing = state.staples.find((s) => norm(s.text) === norm(entry.text));
           if (existing) {
-            skipped.push(existing);
+            if (!skippedIds.has(existing.id)) {
+              skippedIds.add(existing.id);
+              skipped.push(existing);
+            }
             continue;
           }
           if (state.staples.length >= MAX_STAPLES) {
@@ -1058,7 +1126,9 @@ export default {
           state.staples.push(st);
           added.push(st);
         }
-        saveState(ctx, state);
+        if (added.length > 0) {
+          saveState(ctx, state);
+        }
         const lines = [];
         if (added.length > 0) {
           lines.push(
@@ -1172,7 +1242,9 @@ export default {
           return;
         }
         const res = addItemsToState(state, items, senderName(ctx), Date.now());
-        saveState(ctx, state);
+        if (res.added.length > 0 || res.restored.length > 0) {
+          saveState(ctx, state);
+        }
         ctx.reply(formatAddSummary(res, state.active.length));
         return;
       }
@@ -1187,7 +1259,7 @@ export default {
         return;
       }
 
-      const undoMatch = raw.match(/^(?:undo|u)\s+([\s\S]+)$/i);
+      const undoMatch = raw.match(/^(?:unbuy|undo|u)\s+([\s\S]+)$/i);
       if (undoMatch) {
         handleUnbuy(ctx, state, undoMatch[1]);
         return;
