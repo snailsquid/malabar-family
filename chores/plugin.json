@@ -9,7 +9,7 @@
     {
       "name": "chore",
       "description": "Add, complete, rotate, schedule, and manage household chores",
-      "usage": "<add|list|mine|done|undo|skip|claim|assign|schedule|pause|resume|delete|info|history|nudge|digest|members|link|help> [args]"
+      "usage": "<add|list|mine|overdue|done|undo|skip|claim|assign|schedule|pause|resume|delete|info|history|nudge|digest|members|link|help> [args]"
     },
     {
       "name": "chores",

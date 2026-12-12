@@ -1,7 +1,9 @@
 const STATE_KEY = "state";
 const SESSION_TTL_SECS = 48 * 3600;
 const MAX_TRACKED_MESSAGES = 30;
-const CHECKMARK_EMOJIS = new Set(["✅", "☑️", "✔️", "✔"]);
+const CHECKMARK_EMOJIS = new Set(["✅", "☑️", "☑", "✔️", "✔"]);
+const CLEAR_ASSIGNEE_WORDS = new Set(["none", "unassigned", "anyone", "-"]);
+const VALID_LIST_MODES = new Set(["active", "all", "overdue", "mine"]);
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const DAY_LOOKUP = {
@@ -14,20 +16,18 @@ const DAY_LOOKUP = {
   sat: 6, saturday: 6,
 };
 
-// --- Timezone & Date Helpers (all calendar math uses UTC getters on shifted epoch) ---
-
 function parseUtcOffset(raw) {
   if (typeof raw === "number" && Number.isFinite(raw)) {
     const mins = Math.abs(raw) <= 14 ? Math.round(raw * 60) : Math.round(raw);
     return mins >= -720 && mins <= 840 ? mins : 0;
   }
-  const s = String(raw || "").trim().toUpperCase().replace(/^UTC/, "").replace(/^GMT/, "");
+  const s = String(raw || "").trim().toUpperCase().replace(/^(?:UTC|GMT)/, "").trim();
   if (!s || s === "Z" || s === "0") return 0;
-  const m = s.match(/^([+-])?(\d{1,2})(?::?(\d{2}))?$/);
+  const m = s.match(/^([+-])?(?:(\d{1,2})(?::(\d{2}))?|(\d{2})(\d{2}))$/);
   if (!m) return 0;
   const sign = m[1] === "-" ? -1 : 1;
-  const hours = Number(m[2]);
-  const mins = m[3] ? Number(m[3]) : 0;
+  const hours = Number(m[2] !== undefined ? m[2] : m[4]);
+  const mins = Number(m[3] !== undefined ? m[3] : m[5] !== undefined ? m[5] : 0);
   if (mins >= 60) return 0;
   const total = sign * (hours * 60 + mins);
   return total >= -720 && total <= 840 ? total : 0;
@@ -36,16 +36,10 @@ function parseUtcOffset(raw) {
 function formatOffset(mins) {
   const sign = mins < 0 ? "-" : "+";
   const abs = Math.abs(mins);
-  const h = String(Math.floor(abs / 60)).padStart(2, "0");
-  const m = String(abs % 60).padStart(2, "0");
-  return `${sign}${h}:${m}`;
+  return `UTC${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
 }
 
 function getOffsetMinutes(ctx) {
-  // shortcut: uses plugin utc_offset config until malabar-core exposes room timezone on ctx
-  if (typeof ctx.utcOffsetMinutes === "number" && Number.isFinite(ctx.utcOffsetMinutes)) {
-    return parseUtcOffset(ctx.utcOffsetMinutes);
-  }
   return parseUtcOffset(ctx.config.get("utc_offset"));
 }
 
@@ -56,6 +50,12 @@ function pad2(n) {
 function localTodayStr(offsetMin, nowMs) {
   const d = new Date((nowMs == null ? Date.now() : nowMs) + offsetMin * 60000);
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+function formatTimestampLocalDate(isoStr, offsetMin) {
+  const ms = Date.parse(isoStr);
+  if (Number.isFinite(ms)) return localTodayStr(offsetMin, ms);
+  return String(isoStr || "").slice(0, 10);
 }
 
 function parseDateStr(str) {
@@ -117,7 +117,10 @@ function localTimeToUtcCron(hhmm, offsetMin) {
   return `${utcMin % 60} ${Math.floor(utcMin / 60)} * * *`;
 }
 
-// --- Schedule Parsing & Rollover ---
+function looksLikeScheduleAttempt(raw) {
+  const s = String(raw || "").trim();
+  return /^(?:every\b|monthly\b|weekly\b|daily\b|biweekly\b|weekdays?\b|weekends?\b|in\s+\d|due\b|\d{4}-\d{1,2}-\d{1,2}$)/i.test(s);
+}
 
 function parseSchedule(raw, todayStr) {
   const text = String(raw || "").trim();
@@ -173,7 +176,6 @@ function parseSchedule(raw, todayStr) {
     return { schedule: sched, dueDate: firstDueDate(sched, todayStr) };
   }
 
-  // One-off due dates: [due] today | tomorrow | in Nd/Nw | YYYY-MM-DD
   const dueBody = lower.replace(/^due\s+/, "");
   if (dueBody === "today") {
     return { schedule: { kind: "once" }, dueDate: todayStr };
@@ -195,7 +197,6 @@ function parseSchedule(raw, todayStr) {
     return { schedule: { kind: "once" }, dueDate: dueBody };
   }
 
-  // Weekday list: [every] mon,thu | mon wed fri | tue/fri
   const wdBody = lower.replace(/^every\s+/, "");
   const tokens = wdBody.split(/[\s,/]+/).filter(Boolean);
   if (tokens.length > 0 && tokens.every((t) => Object.prototype.hasOwnProperty.call(DAY_LOOKUP, t))) {
@@ -298,8 +299,6 @@ function formatDueBadge(dueDate, todayStr) {
   return dueDate;
 }
 
-// --- State, Members & Mentions ---
-
 function defaultState() {
   return {
     nextId: 1,
@@ -351,14 +350,26 @@ function localPart(userId) {
   return at > 0 ? s.slice(0, at) : s;
 }
 
+function senderDisplayName(state, sender) {
+  if (!sender) return "Someone";
+  if (sender.name && sender.name !== sender.id) return sender.name;
+  if (sender.id && state.members[sender.id] && state.members[sender.id].name) {
+    return state.members[sender.id].name;
+  }
+  return sender.id ? localPart(sender.id) : "Someone";
+}
+
 function learnSender(state, sender) {
   if (!sender || !sender.id) return;
-  const existing = state.members[sender.id] || { name: sender.name || localPart(sender.id), aliases: [] };
-  if (sender.name && sender.name !== sender.id) {
+  const hasRealName = Boolean(sender.name && sender.name !== sender.id);
+  const existing = state.members[sender.id] || {
+    name: hasRealName ? sender.name : localPart(sender.id),
+    aliases: [],
+  };
+  if (hasRealName) {
     existing.name = sender.name;
   }
   state.members[sender.id] = existing;
-  // Refresh display name on chores referencing this userId
   for (const chore of state.chores) {
     for (const a of chore.assignees || []) {
       if (a.userId === sender.id && existing.name) {
@@ -385,52 +396,103 @@ function findMemberByName(state, name) {
   return null;
 }
 
-function parseAssignees(raw, msgMentions, state) {
+function splitAssigneeTokens(text) {
+  if (!text.includes(",")) {
+    return text.split(/\s+/).filter(Boolean);
+  }
+  const out = [];
+  for (const seg of text.split(",")) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes("@")) {
+      for (const tok of trimmed.split(/\s+/)) {
+        if (tok) out.push(tok);
+      }
+    } else {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function filterAssigneeMentions(msgMentions, excludedText) {
+  if (!Array.isArray(msgMentions) || msgMentions.length === 0) return [];
+  if (!excludedText) return msgMentions.slice();
+  const excludedLower = String(excludedText).toLowerCase();
+  const remaining = [];
+  for (const jid of msgMentions) {
+    const lp = localPart(jid).toLowerCase();
+    const appearedOutside =
+      excludedLower.includes(`@${lp}`) || excludedLower.includes(`@${String(jid).toLowerCase()}`);
+    if (!appearedOutside) {
+      remaining.push(jid);
+    }
+  }
+  return remaining;
+}
+
+function parseAssignees(raw, msgMentions, state, excludedText) {
   const text = String(raw || "").trim();
   if (!text) return [];
-  const lower = text.toLowerCase();
-  if (lower === "none" || lower === "unassigned" || lower === "anyone" || lower === "-") {
+  if (CLEAR_ASSIGNEE_WORDS.has(text.toLowerCase())) {
     return [];
   }
 
-  const parts = text.includes(",")
-    ? text.split(",").map((s) => s.trim()).filter(Boolean)
-    : text.split(/\s+/).filter(Boolean);
+  const parts = splitAssigneeTokens(text);
+  const unusedMentions = filterAssigneeMentions(msgMentions, excludedText);
+  const resolved = new Array(parts.length).fill(null);
 
-  const unusedMentions = Array.isArray(msgMentions) ? msgMentions.slice() : [];
-  const result = [];
-  const seen = new Set();
+  for (let i = 0; i < parts.length; i++) {
+    const token = parts[i];
+    if (!token.startsWith("@")) continue;
+    const handle = token.slice(1).trim();
+    if (!handle) continue;
+    const idx = unusedMentions.findIndex(
+      (jid) => jid.toLowerCase() === handle.toLowerCase() || localPart(jid).toLowerCase() === handle.toLowerCase()
+    );
+    if (idx >= 0) {
+      const matchedJid = unusedMentions.splice(idx, 1)[0];
+      const known = state.members[matchedJid];
+      const displayName = known && known.name ? known.name : localPart(matchedJid);
+      if (!known) {
+        state.members[matchedJid] = { name: displayName, aliases: [] };
+      }
+      resolved[i] = { userId: matchedJid, name: displayName };
+    }
+  }
 
-  for (const token of parts) {
-    let entry;
+  for (let i = 0; i < parts.length; i++) {
+    if (resolved[i]) continue;
+    const token = parts[i];
     if (token.startsWith("@")) {
       const handle = token.slice(1).trim();
       if (!handle) continue;
-      let matchedJid = null;
-      const idx = unusedMentions.findIndex(
-        (jid) => jid.toLowerCase() === handle.toLowerCase() || localPart(jid).toLowerCase() === handle.toLowerCase()
-      );
-      if (idx >= 0) {
-        matchedJid = unusedMentions.splice(idx, 1)[0];
+      const known = findMemberByName(state, handle);
+      if (known) {
+        const idx = unusedMentions.indexOf(known.userId);
+        if (idx >= 0) unusedMentions.splice(idx, 1);
+        resolved[i] = { userId: known.userId, name: known.name };
       } else if (unusedMentions.length > 0) {
-        matchedJid = unusedMentions.shift();
-      }
-      if (matchedJid) {
-        const known = state.members[matchedJid];
-        const displayName = known && known.name ? known.name : handle;
-        if (!known) {
+        const matchedJid = unusedMentions.shift();
+        const mem = state.members[matchedJid];
+        const displayName = mem && mem.name ? mem.name : handle;
+        if (!mem) {
           state.members[matchedJid] = { name: displayName, aliases: [] };
         }
-        entry = { userId: matchedJid, name: displayName };
+        resolved[i] = { userId: matchedJid, name: displayName };
       } else {
-        const known = findMemberByName(state, handle);
-        entry = known ? { userId: known.userId, name: known.name } : { userId: null, name: handle };
+        resolved[i] = { userId: null, name: handle };
       }
     } else {
       const known = findMemberByName(state, token);
-      entry = known ? { userId: known.userId, name: known.name } : { userId: null, name: token };
+      resolved[i] = known ? { userId: known.userId, name: known.name } : { userId: null, name: token };
     }
+  }
 
+  const result = [];
+  const seen = new Set();
+  for (const entry of resolved) {
+    if (!entry) continue;
     const dedupeKey = entry.userId ? `u:${entry.userId}` : `n:${entry.name.toLowerCase()}`;
     if (!seen.has(dedupeKey)) {
       seen.add(dedupeKey);
@@ -465,7 +527,8 @@ function assigneeLabel(state, assignee, withPing, mentionBag) {
 function matchesSender(assignee, sender, state) {
   if (!assignee || !sender) return false;
   if (assignee.userId && sender.id && assignee.userId === sender.id) return true;
-  if (!assignee.userId && sender.name && assignee.name.toLowerCase() === sender.name.toLowerCase()) {
+  const senderName = senderDisplayName(state, sender);
+  if (!assignee.userId && senderName && assignee.name.toLowerCase() === senderName.toLowerCase()) {
     return true;
   }
   const info = sender.id ? state.members[sender.id] : null;
@@ -475,36 +538,48 @@ function matchesSender(assignee, sender, state) {
   return false;
 }
 
-// --- Cron Reconciliation ---
+function reconcileSlot(ctx, state, existingJobs, slot, jobName, jobIdKey, cronKey, offsetMin) {
+  const desiredCron = localTimeToUtcCron(state.digest[slot], offsetMin);
+  const slotJobs = existingJobs.filter((j) => j && j.name === jobName);
+  const currentId = state.digest[jobIdKey];
+
+  const isSynced =
+    state.digest[cronKey] === desiredCron &&
+    (desiredCron === null
+      ? !currentId && slotJobs.length === 0
+      : Boolean(currentId) && slotJobs.length === 1 && slotJobs[0].id === currentId);
+
+  if (isSynced) return false;
+
+  const cancelled = new Set();
+  for (const j of slotJobs) {
+    if (j.id && !cancelled.has(j.id)) {
+      ctx.schedule.cancel(j.id);
+      cancelled.add(j.id);
+    }
+  }
+  if (currentId && !cancelled.has(currentId)) {
+    ctx.schedule.cancel(currentId);
+  }
+
+  state.digest[jobIdKey] = desiredCron ? ctx.schedule.cron(desiredCron, jobName, {}) : null;
+  state.digest[cronKey] = desiredCron;
+  return true;
+}
 
 function reconcileSchedules(ctx, state) {
   const offsetMin = getOffsetMinutes(ctx);
-  const desiredMorning = localTimeToUtcCron(state.digest.morning, offsetMin);
-  if (desiredMorning !== state.digest.morningCron || (desiredMorning && !state.digest.morningJobId)) {
-    if (state.digest.morningJobId) {
-      ctx.schedule.cancel(state.digest.morningJobId);
-      state.digest.morningJobId = null;
-    }
-    if (desiredMorning) {
-      state.digest.morningJobId = ctx.schedule.cron(desiredMorning, "morning_digest", {});
-    }
-    state.digest.morningCron = desiredMorning;
-  }
-
-  const desiredEvening = localTimeToUtcCron(state.digest.evening, offsetMin);
-  if (desiredEvening !== state.digest.eveningCron || (desiredEvening && !state.digest.eveningJobId)) {
-    if (state.digest.eveningJobId) {
-      ctx.schedule.cancel(state.digest.eveningJobId);
-      state.digest.eveningJobId = null;
-    }
-    if (desiredEvening) {
-      state.digest.eveningJobId = ctx.schedule.cron(desiredEvening, "evening_nudge", {});
-    }
-    state.digest.eveningCron = desiredEvening;
+  const existingJobs = (typeof ctx.schedule.list === "function" ? ctx.schedule.list() : []) || [];
+  const changedMorning = reconcileSlot(
+    ctx, state, existingJobs, "morning", "morning_digest", "morningJobId", "morningCron", offsetMin
+  );
+  const changedEvening = reconcileSlot(
+    ctx, state, existingJobs, "evening", "evening_nudge", "eveningJobId", "eveningCron", offsetMin
+  );
+  if (changedMorning || changedEvening) {
+    saveState(ctx, state);
   }
 }
-
-// --- Lookup & Permissions ---
 
 function requireManagePerm(ctx) {
   if (Boolean(ctx.config.get("admins_only_manage")) && !(ctx.sender && ctx.sender.is_admin)) {
@@ -512,6 +587,14 @@ function requireManagePerm(ctx) {
     return false;
   }
   return true;
+}
+
+function invalidateUndoForChore(state, choreId) {
+  for (const h of state.history) {
+    if (h && h.choreId === choreId) {
+      h.prevChoreSnapshot = null;
+    }
+  }
 }
 
 function findChore(state, query) {
@@ -552,13 +635,12 @@ function sendInteractive(ctx, state, text, choreIds, single, mentions) {
   state.tracked.push({
     messageId: res && res.messageId ? res.messageId : null,
     sessionId,
+    originalChoreIds: choreIds.slice(),
     choreIds: choreIds.slice(),
     single: Boolean(single),
     expiresAtMs: Date.now() + SESSION_TTL_SECS * 1000,
   });
 }
-
-// --- Core Actions (shared by commands, quoted-replies, and reactions) ---
 
 function sortChoresForDisplay(chores) {
   return chores.slice().sort((a, b) => {
@@ -587,11 +669,14 @@ function formatChoreLine(state, chore, todayStr, withPing, mentionBag) {
 }
 
 function completeChore(state, chore, actor, todayStr) {
+  if (chore.paused) {
+    return `⏸️ #${chore.id} *${chore.title}* is paused (resume it first).`;
+  }
   const snapshot = JSON.parse(JSON.stringify(chore));
   const cur = currentAssignee(chore);
   const byId = actor ? actor.id : null;
-  const byName = actor ? actor.name : "Someone";
-  const nowIso = new Date().toISOString();
+  const byName = senderDisplayName(state, actor);
+  const nowIso = new Date(Date.now()).toISOString();
 
   state.history.unshift({
     choreId: chore.id,
@@ -637,23 +722,22 @@ function skipChore(state, chore, skipDateFlag, todayStr) {
     return `⏭️ Skipped ${prevWho} on *${chore.title}* (#${chore.id}) — now ${nextWho}'s turn (${formatDueBadge(chore.dueDate, todayStr)}).`;
   }
 
-  for (const t of state.tracked) {
-    if (Array.isArray(t.choreIds)) {
-      t.choreIds = t.choreIds.filter((id) => id !== chore.id);
-    }
-  }
-
   if (!chore.schedule || chore.schedule.kind === "once") {
-    return `ℹ️ #${chore.id} *${chore.title}* is a non-rotating one-off chore (use \`delete\` to remove it).`;
+    return rotating && skipDateFlag
+      ? `ℹ️ #${chore.id} *${chore.title}* is a one-off chore (no recurring date to skip; omit \`date\` to pass the turn, or use \`delete\`).`
+      : `ℹ️ #${chore.id} *${chore.title}* is a non-rotating one-off chore (use \`delete\` to remove it).`;
   }
   chore.dueDate = nextDueDateAfter(chore.schedule, chore.dueDate, todayStr, true);
   const who = assigneeLabel(state, currentAssignee(chore), false);
   return `⏭️ Skipped occurrence of *${chore.title}* (#${chore.id}) — next due: ${formatDueBadge(chore.dueDate, todayStr)} (${who}).`;
 }
 
-function claimChore(state, chore, sender) {
+function claimChore(ctx, state, chore, sender) {
+  if (chore.paused) {
+    return `⏸️ #${chore.id} *${chore.title}* is paused (resume it first).`;
+  }
   if (!sender || !sender.id) return "Could not identify sender.";
-  const me = { userId: sender.id, name: sender.name || localPart(sender.id) };
+  const me = { userId: sender.id, name: senderDisplayName(state, sender) };
   if (!chore.assignees || chore.assignees.length === 0) {
     chore.assignees = [me];
     chore.turnIndex = 0;
@@ -663,7 +747,12 @@ function claimChore(state, chore, sender) {
   if (existingIdx >= 0) {
     chore.assignees[existingIdx] = me;
     chore.turnIndex = existingIdx;
-  } else if (chore.assignees.length === 1) {
+    return `🙋 ${me.name} took over *${chore.title}* (#${chore.id}).`;
+  }
+  if (Boolean(ctx.config.get("admins_only_manage")) && !sender.is_admin) {
+    return "🔒 Only Room Admins can take over someone else's assigned chore (`admins_only_manage` is enabled).";
+  }
+  if (chore.assignees.length === 1) {
     chore.assignees = [me];
     chore.turnIndex = 0;
   } else {
@@ -672,20 +761,19 @@ function claimChore(state, chore, sender) {
   return `🙋 ${me.name} took over *${chore.title}* (#${chore.id}).`;
 }
 
-// --- Command Handlers ---
-
 function handleList(ctx, state, filterRaw, todayStr) {
   const mode = String(filterRaw || "").trim().toLowerCase() || "active";
-  let items = sortChoresForDisplay(state.chores);
+  if (!VALID_LIST_MODES.has(mode)) {
+    ctx.reply(`Unknown filter "${filterRaw}". Try: \`${ctx.prefix}chores [all|overdue|mine]\`.`);
+    return;
+  }
 
+  let items = sortChoresForDisplay(state.chores);
   if (mode === "overdue") {
     items = items.filter((c) => !c.paused && c.dueDate && c.dueDate < todayStr);
   } else if (mode === "mine") {
     items = items.filter((c) => !c.paused && matchesSender(currentAssignee(c), ctx.sender, state));
-  } else if (mode === "all") {
-    // all active + paused
-  } else {
-    // default active: overdue, due today, undated one-offs, plus upcoming non-paused
+  } else if (mode === "active") {
     items = items.filter((c) => !c.paused);
   }
 
@@ -702,20 +790,21 @@ function handleList(ctx, state, filterRaw, todayStr) {
 
   const titles = {
     overdue: "🔴 Overdue Chores",
-    mine: `📋 Chores for ${ctx.sender ? ctx.sender.name : "you"}`,
+    mine: `📋 Chores for ${senderDisplayName(state, ctx.sender)}`,
     all: "📋 All Chores",
     active: "📋 Household Chores",
   };
-  const header = titles[mode] || titles.active;
-  const lines = [header, ...items.map((c) => formatChoreLine(state, c, todayStr, false, null))];
+  const lines = [titles[mode], ...items.map((c) => formatChoreLine(state, c, todayStr, false, null))];
   const openIds = items.filter((c) => !c.paused).map((c) => c.id);
+  if (openIds.length === 0) {
+    ctx.reply(lines.join("\n"));
+    return;
+  }
   const exampleHint =
     openIds.length === 1
       ? `Reply \`done\` or react ✅ to mark #${openIds[0]} done.`
-      : openIds.length >= 2
-        ? `Reply with a # (e.g. \`${openIds[0]}\`, \`done ${openIds[0]} ${openIds[1]}\`, \`skip ${openIds[0]}\`) or react ✅ if 1 chore is yours.`
-        : "";
-  if (exampleHint) lines.push(exampleHint);
+      : `Reply with a # (e.g. \`${openIds[0]}\`, \`done ${openIds[0]} ${openIds[1]}\`, \`skip ${openIds[0]}\`) or react ✅ if 1 chore is yours.`;
+  lines.push(exampleHint);
 
   sendInteractive(ctx, state, lines.join("\n"), openIds, openIds.length === 1, null);
 }
@@ -745,8 +834,13 @@ function handleAdd(ctx, state, rest, todayStr) {
     if (parsed) {
       schedule = parsed.schedule;
       dueDate = parsed.dueDate;
+    } else if (looksLikeScheduleAttempt(parts[1])) {
+      ctx.reply(
+        `Couldn't understand schedule "${parts[1]}". Try: \`daily\`, \`weekly\`, \`tue,fri\`, \`weekdays\`, \`every 14d\`, \`monthly 1\`, \`tomorrow\`, or \`YYYY-MM-DD\`.`
+      );
+      return;
     } else {
-      assignees = parseAssignees(parts[1], mentions, state);
+      assignees = parseAssignees(parts[1], mentions, state, title);
     }
   } else if (parts.length >= 3) {
     if (parts[1]) {
@@ -761,7 +855,7 @@ function handleAdd(ctx, state, rest, todayStr) {
       dueDate = parsed.dueDate;
     }
     if (parts[2]) {
-      assignees = parseAssignees(parts[2], mentions, state);
+      assignees = parseAssignees(parts[2], mentions, state, `${title} ${parts[1] || ""}`);
     }
   }
 
@@ -773,7 +867,7 @@ function handleAdd(ctx, state, rest, todayStr) {
     turnIndex: 0,
     dueDate,
     paused: false,
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(Date.now()).toISOString(),
     lastDone: null,
   };
   state.chores.push(chore);
@@ -822,15 +916,27 @@ function handleUndoCmd(ctx, state, rest) {
 
   const entry = state.history[idx];
   if (!entry.prevChoreSnapshot) {
-    ctx.reply(`Cannot undo "${entry.title}" (no snapshot saved).`);
+    ctx.reply(`Cannot undo #${entry.choreId} *${entry.title}* (chore was deleted or edited after completion).`);
     return;
   }
-  state.history.splice(idx, 1);
+
   const existingIdx = state.chores.findIndex((c) => c.id === entry.prevChoreSnapshot.id);
-  if (existingIdx >= 0) {
-    state.chores[existingIdx] = entry.prevChoreSnapshot;
-  } else {
+  if (existingIdx < 0) {
+    const isSelf = Boolean(entry.byId && ctx.sender && ctx.sender.id === entry.byId);
+    if (Boolean(ctx.config.get("admins_only_manage")) && !(ctx.sender && ctx.sender.is_admin) && !isSelf) {
+      ctx.reply("🔒 Only Room Admins or the member who completed it can undo a one-off chore (`admins_only_manage` is enabled).");
+      return;
+    }
+    state.history.splice(idx, 1);
     state.chores.push(entry.prevChoreSnapshot);
+  } else {
+    state.history.splice(idx, 1);
+    const current = state.chores[existingIdx];
+    current.dueDate = entry.prevChoreSnapshot.dueDate;
+    current.lastDone = entry.prevChoreSnapshot.lastDone;
+    if (current.assignees && current.assignees.length > 0) {
+      current.turnIndex = entry.prevChoreSnapshot.turnIndex % current.assignees.length;
+    }
   }
   ctx.reply(`↩️ Undid completion of #${entry.choreId} *${entry.title}*.`);
 }
@@ -861,7 +967,7 @@ function handleClaimCmd(ctx, state, rest) {
     ctx.reply(found.error);
     return;
   }
-  ctx.reply(claimChore(state, found.chore, ctx.sender));
+  ctx.reply(claimChore(ctx, state, found.chore, ctx.sender));
 }
 
 function splitTargetAndRest(raw) {
@@ -870,7 +976,7 @@ function splitTargetAndRest(raw) {
     const idx = s.indexOf("|");
     return [s.slice(0, idx).trim(), s.slice(idx + 1).trim()];
   }
-  const sp = s.indexOf(" ");
+  const sp = s.search(/\s/);
   if (sp < 0) return [s, ""];
   return [s.slice(0, sp).trim(), s.slice(sp + 1).trim()];
 }
@@ -887,10 +993,16 @@ function handleAssignCmd(ctx, state, rest) {
     ctx.reply(found.error);
     return;
   }
+  const isClear = CLEAR_ASSIGNEE_WORDS.has(whoRaw.trim().toLowerCase());
   const mentions = ctx.message && Array.isArray(ctx.message.mentions) ? ctx.message.mentions : [];
-  const assignees = parseAssignees(whoRaw, mentions, state);
+  const assignees = isClear ? [] : parseAssignees(whoRaw, mentions, state, target);
+  if (!isClear && assignees.length === 0) {
+    ctx.reply(`Please provide at least one valid assignee, or use \`none\` to unassign.`);
+    return;
+  }
   found.chore.assignees = assignees;
   found.chore.turnIndex = 0;
+  invalidateUndoForChore(state, found.chore.id);
   const label =
     assignees.length === 0
       ? "anyone (unassigned)"
@@ -919,6 +1031,7 @@ function handleScheduleCmd(ctx, state, rest, todayStr) {
   }
   found.chore.schedule = parsed.schedule;
   found.chore.dueDate = parsed.dueDate;
+  invalidateUndoForChore(state, found.chore.id);
   ctx.reply(
     `🗓️ Updated #${found.chore.id} *${found.chore.title}*: ${formatSchedule(parsed.schedule)} (${formatDueBadge(parsed.dueDate, todayStr)}).`
   );
@@ -932,6 +1045,7 @@ function handlePauseResume(ctx, state, rest, pause) {
     return;
   }
   found.chore.paused = pause;
+  invalidateUndoForChore(state, found.chore.id);
   ctx.reply(pause ? `⏸️ Paused #${found.chore.id} *${found.chore.title}*.` : `▶️ Resumed #${found.chore.id} *${found.chore.title}*.`);
 }
 
@@ -943,10 +1057,11 @@ function handleDeleteCmd(ctx, state, rest) {
     return;
   }
   state.chores = state.chores.filter((c) => c.id !== found.chore.id);
+  invalidateUndoForChore(state, found.chore.id);
   ctx.reply(`🗑️ Deleted #${found.chore.id} *${found.chore.title}*.`);
 }
 
-function handleInfoCmd(ctx, state, rest, todayStr) {
+function handleInfoCmd(ctx, state, rest, todayStr, offsetMin) {
   const found = findChore(state, rest);
   if (found.error) {
     ctx.reply(found.error);
@@ -972,11 +1087,11 @@ function handleInfoCmd(ctx, state, rest, todayStr) {
     lines.push(`• Rotation: ${order}`);
   }
   if (c.lastDone) {
-    lines.push(`• Last done: ${c.lastDone.byName} on ${c.lastDone.at.slice(0, 10)}`);
+    lines.push(`• Last done: ${c.lastDone.byName} on ${formatTimestampLocalDate(c.lastDone.at, offsetMin)}`);
   }
   const recent = state.history.filter((h) => h.choreId === c.id).slice(0, 3);
   if (recent.length > 0) {
-    lines.push("• Recent: " + recent.map((h) => `${h.byName} (${h.at.slice(0, 10)})`).join(", "));
+    lines.push("• Recent: " + recent.map((h) => `${h.byName} (${formatTimestampLocalDate(h.at, offsetMin)})`).join(", "));
   }
   if (!c.paused) {
     lines.push("Reply `done`, `skip`, or react ✅ to complete.");
@@ -986,7 +1101,7 @@ function handleInfoCmd(ctx, state, rest, todayStr) {
   }
 }
 
-function handleHistoryCmd(ctx, state, rest) {
+function handleHistoryCmd(ctx, state, rest, offsetMin) {
   const q = String(rest || "").trim();
   let entries = state.history;
   if (q) {
@@ -1006,7 +1121,7 @@ function handleHistoryCmd(ctx, state, rest) {
   }
   const lines = [
     q ? `📜 Completion History ("${q}")` : "📜 Recent Completions",
-    ...slice.map((h) => `• ${h.at.slice(0, 10)} — *${h.title}* (#${h.choreId}) by ${h.byName}`),
+    ...slice.map((h) => `• ${formatTimestampLocalDate(h.at, offsetMin)} — *${h.title}* (#${h.choreId}) by ${h.byName}`),
   ];
   ctx.reply(lines.join("\n"));
 }
@@ -1077,7 +1192,7 @@ function handleDigestCmd(ctx, state, rest) {
   state.digest[slot] = hhmm;
   reconcileSchedules(ctx, state);
   ctx.reply(
-    `⏰ ${slot === "morning" ? "Daily digest" : "Evening overdue nudge"} set to ${hhmm} (UTC${offsetStr}).`
+    `⏰ ${slot === "morning" ? "Daily digest" : "Evening overdue nudge"} set to ${hhmm} (${offsetStr}).`
   );
 }
 
@@ -1110,35 +1225,70 @@ function handleMembersCmd(ctx, state) {
 function handleLinkCmd(ctx, state, rest) {
   if (!requireManagePerm(ctx)) return;
   const trimmed = String(rest || "").trim();
-  const atIdx = trimmed.lastIndexOf("@");
-  if (atIdx <= 0) {
+  const m = trimmed.match(/^(.+?)\s+(@\S+)$/);
+  if (!m) {
     ctx.reply(`Usage: \`${ctx.prefix}chore link <plain name> @user\``);
     return;
   }
-  const plainName = trimmed.slice(0, atIdx).trim();
-  const mentionToken = trimmed.slice(atIdx).trim();
+  const plainName = m[1].trim();
+  const mentionToken = m[2].trim();
   const mentions = ctx.message && Array.isArray(ctx.message.mentions) ? ctx.message.mentions : [];
-  const parsed = parseAssignees(mentionToken, mentions, state);
+  const parsed = parseAssignees(mentionToken, mentions, state, plainName);
   if (parsed.length !== 1 || !parsed[0].userId) {
     ctx.reply(`Please @mention a WhatsApp user to link "${plainName}" to.`);
     return;
   }
   const target = parsed[0];
+  const plainLower = plainName.toLowerCase();
+
+  for (const [uid, existing] of Object.entries(state.members)) {
+    if (uid !== target.userId && Array.isArray(existing.aliases)) {
+      existing.aliases = existing.aliases.filter((a) => a.toLowerCase() !== plainLower);
+    }
+  }
+
   const info = state.members[target.userId] || { name: target.name, aliases: [] };
   if (!Array.isArray(info.aliases)) info.aliases = [];
-  if (!info.aliases.some((a) => a.toLowerCase() === plainName.toLowerCase())) {
+  if (!info.aliases.some((a) => a.toLowerCase() === plainLower)) {
     info.aliases.push(plainName);
   }
   state.members[target.userId] = info;
 
   let updated = 0;
   for (const chore of state.chores) {
-    for (const a of chore.assignees || []) {
-      if (!a.userId && a.name.toLowerCase() === plainName.toLowerCase()) {
+    if (!Array.isArray(chore.assignees) || chore.assignees.length === 0) continue;
+    let touched = false;
+    const prevCurrent = currentAssignee(chore);
+    for (const a of chore.assignees) {
+      if (!a.userId && a.name.toLowerCase() === plainLower) {
         a.userId = target.userId;
         a.name = info.name || target.name;
-        updated++;
+        touched = true;
       }
+    }
+    if (touched) {
+      updated++;
+      const deduped = [];
+      const seen = new Set();
+      for (const a of chore.assignees) {
+        const key = a.userId ? `u:${a.userId}` : `n:${a.name.toLowerCase()}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          deduped.push(a);
+        }
+      }
+      chore.assignees = deduped;
+      const prevKey = prevCurrent
+        ? prevCurrent.userId
+          ? `u:${prevCurrent.userId}`
+          : prevCurrent.name.toLowerCase() === plainLower
+            ? `u:${target.userId}`
+            : `n:${prevCurrent.name.toLowerCase()}`
+        : null;
+      const newIdx = prevKey
+        ? deduped.findIndex((a) => (a.userId ? `u:${a.userId}` : `n:${a.name.toLowerCase()}`) === prevKey)
+        : 0;
+      chore.turnIndex = newIdx >= 0 ? newIdx : 0;
     }
   }
   ctx.reply(`🔗 Linked "${plainName}" → ${info.name || target.name} (updated ${updated} chore${updated === 1 ? "" : "s"}).`);
@@ -1189,7 +1339,9 @@ function sendScheduledDigest(ctx, state, isEvening, todayStr) {
   );
 }
 
-// --- Plugin Export ---
+function trackedOriginals(entry) {
+  return Array.isArray(entry.originalChoreIds) ? entry.originalChoreIds : entry.choreIds || [];
+}
 
 export default {
   commands: {
@@ -1206,7 +1358,8 @@ export default {
       const state = loadState(ctx);
       learnSender(state, ctx.sender);
       reconcileSchedules(ctx, state);
-      const todayStr = localTodayStr(getOffsetMinutes(ctx));
+      const offsetMin = getOffsetMinutes(ctx);
+      const todayStr = localTodayStr(offsetMin);
 
       const trimmed = String(args || "").trim();
       if (!trimmed) {
@@ -1215,7 +1368,7 @@ export default {
         return;
       }
 
-      const sp = trimmed.indexOf(" ");
+      const sp = trimmed.search(/\s/);
       const sub = (sp < 0 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
       const rest = sp < 0 ? "" : trimmed.slice(sp + 1).trim();
 
@@ -1270,11 +1423,11 @@ export default {
           break;
         case "info":
         case "show":
-          handleInfoCmd(ctx, state, rest, todayStr);
+          handleInfoCmd(ctx, state, rest, todayStr, offsetMin);
           break;
         case "history":
         case "log":
-          handleHistoryCmd(ctx, state, rest);
+          handleHistoryCmd(ctx, state, rest, offsetMin);
           break;
         case "nudge":
         case "ping":
@@ -1307,8 +1460,9 @@ export default {
     const state = loadState(ctx);
     learnSender(state, ctx.sender);
     const todayStr = localTodayStr(getOffsetMinutes(ctx));
+    const nowMs = Date.now();
 
-    const entry = state.tracked.find((t) => t.sessionId === session.id);
+    const entry = state.tracked.find((t) => t.sessionId === session.id && t.expiresAtMs > nowMs);
     if (!entry) {
       ctx.reply(`That chore message has expired. Run \`${ctx.prefix}chores\` for a fresh list.`);
       return;
@@ -1317,53 +1471,68 @@ export default {
     const raw = String((message && message.text) || "").trim();
     if (!raw) return;
     const lower = raw.toLowerCase();
+    const originals = trackedOriginals(entry);
 
-    // Single-chore shorthand (done / skip / claim / ✅)
-    if (entry.single || entry.choreIds.length === 1) {
-      const targetId = entry.choreIds[0];
-      const chore = state.chores.find((c) => c.id === targetId);
-      if (lower === "done" || lower === "yes" || CHECKMARK_EMOJIS.has(raw) || lower === `#${targetId}` || lower === String(targetId)) {
+    if (entry.single && originals.length === 1) {
+      const targetId = originals[0];
+      const isDoneToken =
+        lower === "done" ||
+        lower === "yes" ||
+        CHECKMARK_EMOJIS.has(raw) ||
+        lower === `#${targetId}` ||
+        lower === String(targetId) ||
+        lower === `done ${targetId}` ||
+        lower === `done #${targetId}`;
+      const isSkipToken = lower === "skip" || lower === "skip date" || lower === "skip occurrence";
+      const isClaimToken = lower === "claim";
+
+      if (isDoneToken || isSkipToken || isClaimToken) {
+        if (!entry.choreIds.includes(targetId)) {
+          ctx.reply(`ℹ️ #${targetId} was already completed from this message.`);
+          saveState(ctx, state);
+          return;
+        }
+        const chore = state.chores.find((c) => c.id === targetId);
         if (!chore) {
-          ctx.reply("That chore is already completed or removed.");
-        } else {
+          ctx.reply("That chore is no longer active.");
+        } else if (isDoneToken) {
           ctx.reply(completeChore(state, chore, ctx.sender, todayStr));
-        }
-        saveState(ctx, state);
-        return;
-      }
-      if (lower === "skip" || lower === "skip date" || lower === "skip occurrence") {
-        if (!chore) {
-          ctx.reply("That chore is no longer active.");
-        } else {
+        } else if (isSkipToken) {
           ctx.reply(skipChore(state, chore, lower !== "skip", todayStr));
-        }
-        saveState(ctx, state);
-        return;
-      }
-      if (lower === "claim") {
-        if (!chore) {
-          ctx.reply("That chore is no longer active.");
         } else {
-          ctx.reply(claimChore(state, chore, ctx.sender));
+          ctx.reply(claimChore(ctx, state, chore, ctx.sender));
         }
         saveState(ctx, state);
         return;
       }
     }
 
-    // Multi-chore reply: "done 1 2", "1, 2", "skip 2 [date]", "claim 3"
     const skipMatch = lower.match(/^skip\s+#?(\d+)(?:\s+(date|occurrence))?$/);
     if (skipMatch) {
-      const chore = state.chores.find((c) => c.id === Number(skipMatch[1]));
-      ctx.reply(chore ? skipChore(state, chore, Boolean(skipMatch[2]), todayStr) : `No active chore #${skipMatch[1]}.`);
+      const id = Number(skipMatch[1]);
+      if (!originals.includes(id)) {
+        ctx.reply(`⚠️ #${id} is not on this list.`);
+      } else if (!entry.choreIds.includes(id)) {
+        ctx.reply(`ℹ️ #${id} was already completed from this list.`);
+      } else {
+        const chore = state.chores.find((c) => c.id === id);
+        ctx.reply(chore ? skipChore(state, chore, Boolean(skipMatch[2]), todayStr) : `No active chore #${id}.`);
+      }
       saveState(ctx, state);
       return;
     }
 
     const claimMatch = lower.match(/^claim\s+#?(\d+)$/);
     if (claimMatch) {
-      const chore = state.chores.find((c) => c.id === Number(claimMatch[1]));
-      ctx.reply(chore ? claimChore(state, chore, ctx.sender) : `No active chore #${claimMatch[1]}.`);
+      const id = Number(claimMatch[1]);
+      if (!originals.includes(id)) {
+        ctx.reply(`⚠️ #${id} is not on this list.`);
+      } else if (!entry.choreIds.includes(id)) {
+        ctx.reply(`ℹ️ #${id} was already completed from this list.`);
+      } else {
+        const chore = state.chores.find((c) => c.id === id);
+        ctx.reply(chore ? claimChore(ctx, state, chore, ctx.sender) : `No active chore #${id}.`);
+      }
       saveState(ctx, state);
       return;
     }
@@ -1374,11 +1543,13 @@ export default {
       const ids = Array.from(new Set(idTokens.map((t) => Number(t.replace(/^#/, "")))));
       const replies = [];
       for (const id of ids) {
-        const chore = state.chores.find((c) => c.id === id);
-        if (!chore) {
-          replies.push(`⚠️ #${id} is not active.`);
+        if (!originals.includes(id)) {
+          replies.push(`⚠️ #${id} is not on this list.`);
+        } else if (!entry.choreIds.includes(id)) {
+          replies.push(`ℹ️ #${id} was already completed from this list.`);
         } else {
-          replies.push(completeChore(state, chore, ctx.sender, todayStr));
+          const chore = state.chores.find((c) => c.id === id);
+          replies.push(chore ? completeChore(state, chore, ctx.sender, todayStr) : `⚠️ #${id} is not active.`);
         }
       }
       ctx.reply(replies.join("\n"));
@@ -1392,7 +1563,10 @@ export default {
   onReaction(ctx, event) {
     if (!event || !CHECKMARK_EMOJIS.has(event.emoji)) return;
     const state = loadState(ctx);
-    const entry = state.tracked.find((t) => t.messageId && t.messageId === event.messageId);
+    const nowMs = Date.now();
+    const entry = state.tracked.find(
+      (t) => t.messageId && t.messageId === event.messageId && t.expiresAtMs > nowMs
+    );
     if (!entry) return;
 
     learnSender(state, ctx.sender);
@@ -1403,7 +1577,7 @@ export default {
 
     if (openChores.length === 0) return;
 
-    if (openChores.length === 1) {
+    if (entry.single && openChores.length === 1) {
       ctx.reply(completeChore(state, openChores[0], ctx.sender, todayStr), { replyTo: event.messageId });
       saveState(ctx, state);
       return;
@@ -1416,10 +1590,17 @@ export default {
       return;
     }
 
-    ctx.reply(
-      `Multiple chores are on that list — quote-reply with the chore # (e.g. \`${openChores[0].id}\`) to mark one done.`,
-      { replyTo: event.messageId }
-    );
+    if (openChores.length === 1 && (!openChores[0].assignees || openChores[0].assignees.length === 0)) {
+      ctx.reply(completeChore(state, openChores[0], ctx.sender, todayStr), { replyTo: event.messageId });
+      saveState(ctx, state);
+      return;
+    }
+
+    const prompt =
+      openChores.length === 1
+        ? `That remaining chore isn't assigned to you — quote-reply with \`${openChores[0].id}\` to mark it done.`
+        : `Multiple chores are on that list — quote-reply with the chore # (e.g. \`${openChores[0].id}\`) to mark one done.`;
+    ctx.reply(prompt, { replyTo: event.messageId });
     saveState(ctx, state);
   },
 
@@ -1429,10 +1610,18 @@ export default {
     reconcileSchedules(ctx, state);
     const todayStr = localTodayStr(getOffsetMinutes(ctx));
 
-    if (job.name === "morning_digest" && state.digest.morning) {
-      sendScheduledDigest(ctx, state, false, todayStr);
-    } else if (job.name === "evening_nudge" && state.digest.evening) {
-      sendScheduledDigest(ctx, state, true, todayStr);
+    if (job.name === "morning_digest") {
+      if (state.digest.morning && job.id === state.digest.morningJobId) {
+        sendScheduledDigest(ctx, state, false, todayStr);
+      } else if (job.id && job.id !== state.digest.morningJobId) {
+        ctx.schedule.cancel(job.id);
+      }
+    } else if (job.name === "evening_nudge") {
+      if (state.digest.evening && job.id === state.digest.eveningJobId) {
+        sendScheduledDigest(ctx, state, true, todayStr);
+      } else if (job.id && job.id !== state.digest.eveningJobId) {
+        ctx.schedule.cancel(job.id);
+      }
     }
     saveState(ctx, state);
   },
